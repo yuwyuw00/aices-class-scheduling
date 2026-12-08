@@ -352,7 +352,7 @@ export const aicesApi = {
       offering_ids: string[];
       subject_codes: string[];
       section_codes: string[];
-      combined_enrollee_size: number;
+      combined_enrollee_size: number | null;
       instructor_id: string;
       room_code: string;
       day_pattern: DayPattern;
@@ -380,7 +380,7 @@ export const aicesApi = {
       day_pattern: DayPattern;
       start_slot: number;
       end_slot: number;
-      combined_enrollee_size: number;
+      combined_enrollee_size: number | null;
       is_locked: boolean;
       source: ScheduleBlock['source'];
     }>

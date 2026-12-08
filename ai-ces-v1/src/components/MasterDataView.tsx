@@ -169,7 +169,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
   const [offProg, setOffProg] = useState<OfferingProgram>('BSCS');
   const [offYear, setOffYear] = useState(1);
   const [offSec, setOffSec] = useState<'A' | 'B' | 'C'>('A');
-  const [offSize, setOffSize] = useState(32);
+  const [offSize, setOffSize] = useState<string>('');
 
   const q = search.trim().toLowerCase();
 
@@ -325,6 +325,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
     setSubEquiv('');
 
     setOffSubj(subjects[0]?.subject_code || 'CSM121N');
+    setOffSize('');
     setModalOpen(true);
   };
 
@@ -471,6 +472,12 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
           });
         }
       } else {
+        const parsedSize = offSize.trim() !== '' ? Number(offSize) : null;
+        if (parsedSize !== null && (Number.isNaN(parsedSize) || parsedSize < 1 || parsedSize > 200)) {
+          setFormError('Enrollee Size must be between 1 and 200 (or left blank).');
+          setSubmitting(false);
+          return;
+        }
         const offId = `OFF-${semesterId}-${offProg}${offYear}${offSec}-${offSubj}-${Date.now()
           .toString()
           .slice(-4)}`;
@@ -481,7 +488,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
           program: offProg,
           year_level: offYear,
           section: offSec,
-          enrollee_size: offSize,
+          enrollee_size: parsedSize,
           is_locked: false,
           merge_group_id: null,
         });
@@ -863,7 +870,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                     <td className="py-3 px-4 font-semibold text-slate-900">{o.section_code}</td>
                     <td className="py-3 px-4 font-mono text-slate-800">{o.subject_code}</td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
-                      {o.enrollee_size}
+                      {o.enrollee_size ?? '—'}
                     </td>
                     <td className="py-3 px-4 font-mono text-violet-700">
                       {o.merge_group_id ?? '—'}
@@ -1323,13 +1330,16 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                     </div>
                   </div>
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">Enrollee Size</label>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Enrollee Size (optional)
+                    </label>
                     <input
                       type="number"
                       min={1}
-                      max={150}
+                      max={200}
+                      placeholder="Optional"
                       value={offSize}
-                      onChange={(e) => setOffSize(Number(e.target.value) || 30)}
+                      onChange={(e) => setOffSize(e.target.value)}
                       className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md"
                     />
                   </div>

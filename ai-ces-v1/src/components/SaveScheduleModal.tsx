@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   GitMerge,
   Lock,
   Pencil,
@@ -35,6 +37,8 @@ export const SaveScheduleModal: React.FC<SaveScheduleModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const [warningsExpanded, setWarningsExpanded] = useState(false);
+
   if (!isOpen) return null;
 
   const hardConflicts = conflicts.filter(
@@ -172,12 +176,6 @@ export const SaveScheduleModal: React.FC<SaveScheduleModalProps> = ({
                   <p className="text-xs text-emerald-800/90 leading-relaxed">
                     No room, instructor, section, availability, or capacity violations were detected
                     in this draft.
-                    {warnings.length > 0 && (
-                      <span className="block mt-1 text-amber-800 font-medium">
-                        Note: {warnings.length} soft notice{warnings.length === 1 ? '' : 's'} (e.g.
-                        Full-Time Extra Load) are logged for faculty tracking.
-                      </span>
-                    )}
                   </p>
                 </div>
               </div>
@@ -215,6 +213,49 @@ export const SaveScheduleModal: React.FC<SaveScheduleModalProps> = ({
                     </li>
                   )}
                 </ul>
+              </div>
+            )}
+
+            {/* Collapsible Non-Blocking Advisory Warnings (Outside Forte / Extra Load) */}
+            {warnings.length > 0 && (
+              <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50/75 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setWarningsExpanded((prev) => !prev)}
+                  aria-expanded={warningsExpanded}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-left hover:bg-amber-100/50 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    {warningsExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    )}
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span className="font-semibold text-amber-900">
+                      {warnings.length} Advisory {warnings.length === 1 ? 'Warning' : 'Warnings'}{' '}
+                      (non-blocking)
+                    </span>
+                  </span>
+                  <span className="text-[11px] font-medium text-amber-800 whitespace-nowrap shrink-0">
+                    {warningsExpanded ? 'Hide' : 'Details'}
+                  </span>
+                </button>
+                {warningsExpanded && (
+                  <ul className="px-3.5 pb-3 pt-1 border-t border-amber-200/70 space-y-1.5 max-h-36 overflow-y-auto">
+                    {warnings.map((w) => (
+                      <li
+                        key={w.conflict_id}
+                        className="text-[11px] text-amber-950 bg-white/85 border border-amber-200/80 rounded px-2.5 py-1.5"
+                      >
+                        <span className="font-mono font-semibold text-amber-800 mr-1.5">
+                          [{w.type === 'INSTRUCTOR_FORTE_MISMATCH' ? 'Outside Forte' : 'Extra Load'}]
+                        </span>
+                        <span>{w.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </div>

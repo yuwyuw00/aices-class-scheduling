@@ -103,12 +103,16 @@ export const ConflictAlertModal: React.FC<ConflictAlertModalProps> = ({
           {warnings.length > 0 && (
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-700">
-                Load Warnings ({warnings.length})
+                Advisory Warnings ({warnings.length})
               </div>
               <div className="divide-y divide-amber-100 border border-amber-200 rounded-md bg-amber-50/40">
                 {warnings.map((w) => (
                   <div key={w.conflict_id} className="p-3 text-xs text-amber-950">
-                    <span className="font-semibold mr-2">Extra Load ·</span>
+                    <span className="font-semibold mr-2">
+                      {w.type === 'INSTRUCTOR_FORTE_MISMATCH'
+                        ? 'Outside Forte ·'
+                        : 'Extra Load ·'}
+                    </span>
                     <span>{w.message}</span>
                   </div>
                 ))}

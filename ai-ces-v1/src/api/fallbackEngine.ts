@@ -274,7 +274,9 @@ function seedInitialBlocks(offerings: SectionOffering[], semester_id: string): S
     offering_ids: offs.map((o) => o.offering_id),
     subject_codes: Array.from(new Set(offs.map((o) => o.subject_code))),
     section_codes: Array.from(new Set(offs.map((o) => o.section_code))),
-    combined_enrollee_size: offs.reduce((sum, o) => sum + o.enrollee_size, 0),
+    combined_enrollee_size: offs.some((o) => o.enrollee_size != null)
+      ? offs.reduce((sum, o) => sum + (o.enrollee_size ?? 0), 0)
+      : null,
     instructor_id,
     room_code,
     day_pattern,
@@ -482,7 +484,10 @@ function validateScheduleLocal(
     }
 
     if (room) {
-      if (blk.combined_enrollee_size > room.student_capacity) {
+      if (
+        blk.combined_enrollee_size != null &&
+        blk.combined_enrollee_size > room.student_capacity
+      ) {
         conflicts.push({
           conflict_id: `CONF-CAP-${blk.block_id}`,
           type: 'ROOM_OVERCAPACITY',
@@ -544,9 +549,9 @@ function validateScheduleLocal(
         conflicts.push({
           conflict_id: `CONF-FORTE-${blk.block_id}`,
           type: 'INSTRUCTOR_FORTE_MISMATCH',
-          severity: 'HIGH',
+          severity: 'WARNING',
           affected_block_ids: [blk.block_id],
-          message: `${ins.name} does not list ${label} in subject forte.`,
+          message: `Warning: ${ins.name} does not list ${label} in their subject forte.`,
         });
       }
     }
@@ -584,8 +589,13 @@ function validateScheduleLocal(
   return conflicts;
 }
 
-function isRoomCompatible(room: Room, size: number, reqLab: boolean, reqPe: boolean): boolean {
-  if (room.student_capacity < size) return false;
+function isRoomCompatible(
+  room: Room,
+  size: number | null,
+  reqLab: boolean,
+  reqPe: boolean
+): boolean {
+  if (size != null && room.student_capacity < size) return false;
   if (reqPe) return room.room_type === 'Gymnasium';
   if (room.room_type === 'Gymnasium') return false;
   if (reqLab) return room.room_type === 'Laboratory';
@@ -596,7 +606,7 @@ function findPlacement(
   candidate: {
     subject_codes: string[];
     section_codes: string[];
-    combined_enrollee_size: number;
+    combined_enrollee_size: number | null;
     weekly_hours: number;
     requires_lab: boolean;
     is_pe_or_gym: boolean;
@@ -627,15 +637,21 @@ function findPlacement(
   const subjSet = new Set(candidate.subject_codes.map((c) => c.toUpperCase()));
   const loads = computeLoads(placed, subjects, instructors);
 
-  const compatInstructors = instructors
-    .filter((ins) => ins.subject_forte.some((f) => subjSet.has(f.toUpperCase())))
-    .sort((a, b) => {
+  const sortInsByPreference = (list: Instructor[]) =>
+    [...list].sort((a, b) => {
       if (preferred && a.instructor_id === preferred.ins) return -1;
       if (preferred && b.instructor_id === preferred.ins) return 1;
       const la = loads[a.instructor_id]?.current_loads ?? 0;
       const lb = loads[b.instructor_id]?.current_loads ?? 0;
       return la - lb;
     });
+
+  const forteInstructors = sortInsByPreference(
+    instructors.filter((ins) => ins.subject_forte.some((f) => subjSet.has(f.toUpperCase())))
+  );
+  const nonForteInstructors = sortInsByPreference(
+    instructors.filter((ins) => !ins.subject_forte.some((f) => subjSet.has(f.toUpperCase())))
+  );
 
   const canPlace = (day: DayPattern, start: number, end: number, roomCode: string, ins: Instructor): boolean => {
     if (start < MIN_SLOT || end > MAX_SLOT) return false;
@@ -661,11 +677,11 @@ function findPlacement(
     return true;
   };
 
-  // Check preferred exact slot first (minimal perturbation)
+  // Check preferred exact slot first (minimal perturbation — preserves manual non-forte assignments too)
   if (preferred) {
     const dur = getDurationSlots(preferred.day, candidate.weekly_hours);
     const pRoom = compatRooms.find((r) => r.room_code === preferred.room);
-    const pIns = compatInstructors.find((i) => i.instructor_id === preferred.ins);
+    const pIns = instructors.find((i) => i.instructor_id === preferred.ins);
     if (dur && pRoom && pIns && canPlace(preferred.day, preferred.start, preferred.start + dur, pRoom.room_code, pIns)) {
       return {
         day: preferred.day,
@@ -682,24 +698,28 @@ function findPlacement(
     ? [preferred.day, ...validDays.filter((d) => d !== preferred.day)]
     : validDays;
 
-  // Prefer keeping instructors within regular cap first, then allow Full-Time extra load if needed
-  for (const allowExtraPass of [false, true]) {
-    for (const day of orderedDays) {
-      const dur = getDurationSlots(day, candidate.weekly_hours);
-      if (!dur) continue;
+  // Strongly prefer forte-qualified instructors first (regular cap then FT extra load),
+  // falling back to non-forte available instructors only when no forte match is feasible.
+  for (const instructorPool of [forteInstructors, nonForteInstructors]) {
+    if (instructorPool.length === 0) continue;
+    for (const allowExtraPass of [false, true]) {
+      for (const day of orderedDays) {
+        const dur = getDurationSlots(day, candidate.weekly_hours);
+        if (!dur) continue;
 
-      for (let start = 0; start <= MAX_SLOT - dur; start += 1) {
-        const end = start + dur;
-        for (const ins of compatInstructors) {
-          const st = loads[ins.instructor_id];
-          const wouldBeExtra =
-            (st?.current_loads ?? 0) + 1 > ins.max_regular_loads ||
-            (st?.current_units ?? 0) + candidate.unit_credits > ins.max_regular_loads * 3;
-          if (!allowExtraPass && wouldBeExtra) continue;
+        for (let start = 0; start <= MAX_SLOT - dur; start += 1) {
+          const end = start + dur;
+          for (const ins of instructorPool) {
+            const st = loads[ins.instructor_id];
+            const wouldBeExtra =
+              (st?.current_loads ?? 0) + 1 > ins.max_regular_loads ||
+              (st?.current_units ?? 0) + candidate.unit_credits > ins.max_regular_loads * 3;
+            if (!allowExtraPass && wouldBeExtra) continue;
 
-          for (const room of compatRooms) {
-            if (canPlace(day, start, end, room.room_code, ins)) {
-              return { day, start, end, room: room.room_code, ins: ins.instructor_id };
+            for (const room of compatRooms) {
+              if (canPlace(day, start, end, room.room_code, ins)) {
+                return { day, start, end, room: room.room_code, ins: ins.instructor_id };
+              }
             }
           }
         }
@@ -922,15 +942,17 @@ class FallbackStore {
       const a = ungrouped[i];
       if (used.has(a.offering_id)) continue;
       const sa = subjMap.get(a.subject_code.toUpperCase());
-      if (enableMerge && sa && a.enrollee_size <= threshold && !sa.is_pe_or_gym) {
+      if (enableMerge && sa && a.enrollee_size != null && a.enrollee_size <= threshold && !sa.is_pe_or_gym) {
+        const sizeA = a.enrollee_size;
         const equiv = new Set([a.subject_code.toUpperCase(), ...sa.mergeable_equivalents.map((e) => e.toUpperCase())]);
         const partner = ungrouped.slice(i + 1).find((b) => {
           if (used.has(b.offering_id) || b.section_code === a.section_code) return false;
+          if (b.enrollee_size == null) return false;
           const sb = subjMap.get(b.subject_code.toUpperCase());
           return (
             sb &&
             b.enrollee_size <= threshold &&
-            a.enrollee_size + b.enrollee_size <= (sa.requires_lab ? 40 : 45) &&
+            sizeA + b.enrollee_size <= (sa.requires_lab ? 40 : 45) &&
             equiv.has(b.subject_code.toUpperCase()) &&
             sb.requires_lab === sa.requires_lab &&
             sb.weekly_hours === sa.weekly_hours
@@ -959,11 +981,17 @@ class FallbackStore {
       const subjCodes = Array.from(new Set(grp.offs.map((o) => o.subject_code.toUpperCase())));
       const secCodes = Array.from(new Set(grp.offs.map((o) => o.section_code)));
       const subjObjs = subjCodes.map((c) => subjMap.get(c)).filter((s): s is Subject => Boolean(s));
-      const weeklyHours = Math.max(...subjObjs.map((s) => s.weekly_hours), 3);
-      const unitCredits = Math.max(...subjObjs.map((s) => s.total_units), 3);
+      const weeklyHours =
+        subjObjs.length > 0 ? Math.max(...subjObjs.map((s) => s.weekly_hours)) : 3;
+      const unitCredits =
+        subjObjs.length > 0 ? Math.max(...subjObjs.map((s) => s.total_units)) : 0;
       const reqLab = subjObjs.some((s) => s.requires_lab);
       const reqPe = subjObjs.some((s) => s.is_pe_or_gym);
-      const size = grp.offs.reduce((acc, o) => acc + o.enrollee_size, 0);
+      const knownSizes = grp.offs
+        .map((o) => o.enrollee_size)
+        .filter((sz): sz is number => sz != null);
+      const size: number | null =
+        knownSizes.length > 0 ? knownSizes.reduce((acc, sz) => acc + sz, 0) : null;
 
       // Preserve canonical GED109+ICT227N TF 09:00-10:30 AM M-B401 merge slot when feasible
       const isTechWritMerge = subjCodes.includes('GED109') && subjCodes.includes('ICT227N');
@@ -1140,8 +1168,10 @@ class FallbackStore {
 
     for (const blk of toPlace) {
       const subjObjs = blk.subject_codes.map((c) => subjMap.get(c.toUpperCase())).filter((s): s is Subject => Boolean(s));
-      const weeklyHours = Math.max(...subjObjs.map((s) => s.weekly_hours), 3);
-      const unitCredits = Math.max(...subjObjs.map((s) => s.total_units), 3);
+      const weeklyHours =
+        subjObjs.length > 0 ? Math.max(...subjObjs.map((s) => s.weekly_hours)) : 3;
+      const unitCredits =
+        subjObjs.length > 0 ? Math.max(...subjObjs.map((s) => s.total_units)) : 0;
       const reqLab = subjObjs.some((s) => s.requires_lab);
       const reqPe = subjObjs.some((s) => s.is_pe_or_gym);
 
@@ -1315,11 +1345,15 @@ class FallbackStore {
     if (targets.some((t) => t.is_locked)) throw new Error('Unlock all selected blocks before merging.');
 
     const anchor = targets[0];
-    const combinedSize = targets.reduce((sum, b) => sum + b.combined_enrollee_size, 0);
+    const knownSizes = targets
+      .map((b) => b.combined_enrollee_size)
+      .filter((sz): sz is number => sz != null);
+    const combinedSize: number | null =
+      knownSizes.length > 0 ? knownSizes.reduce((sum, sz) => sum + sz, 0) : null;
     const roomCode = (payload.room_code || anchor.room_code).toUpperCase();
     const room = this.rooms.find((r) => r.room_code === roomCode);
     if (!room) throw new Error(`Room ${roomCode} not found.`);
-    if (combinedSize > room.student_capacity) {
+    if (combinedSize != null && combinedSize > room.student_capacity) {
       throw new Error(`Combined enrollees (${combinedSize}) exceed ${roomCode} capacity (${room.student_capacity}).`);
     }
 
@@ -1361,35 +1395,168 @@ class FallbackStore {
   }
 
   importCsv(semesterId: string, csvText: string): CsvImportResponse {
-    const lines = csvText
+    const parseCsvLine = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (inQuotes) {
+          if (ch === '"' && line[i + 1] === '"') {
+            cur += '"';
+            i += 1;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            cur += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    const normalizeHeader = (h: string) => h.trim().toLowerCase().replace(/[\s_]+/g, '_');
+
+    const YEAR_MAP: Record<string, number> = {
+      'first year': 1,
+      '1st year': 1,
+      '1': 1,
+      'second year': 2,
+      '2nd year': 2,
+      '2': 2,
+      'third year': 3,
+      '3rd year': 3,
+      '3': 3,
+      'fourth year': 4,
+      '4th year': 4,
+      '4': 4,
+    };
+
+    const GED_PREFIXES = ['GED', 'GEE', 'REL', 'FIL', 'NST', 'PAF'];
+
+    const cleanedText = csvText.replace(/^\uFEFF/, '');
+    const lines = cleanedText
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
     if (lines.length < 2) {
       throw new Error('CSV must include a header row and at least one offering row.');
     }
-    const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+
+    const headers = parseCsvLine(lines[0]).map(normalizeHeader);
     const idx = (col: string) => headers.indexOf(col);
-    const required = ['subject_code', 'program', 'year_level', 'section', 'enrollee_size'];
+    const required = ['year_level', 'subject_code', 'description', 'section_code', 'lec', 'lab', 'units'];
+    const friendlyNames: Record<string, string> = {
+      year_level: 'Year Level',
+      subject_code: 'Subject Code',
+      description: 'Description',
+      section_code: 'Section Code',
+      lec: 'Lec',
+      lab: 'Lab',
+      units: 'Units',
+    };
     const missing = required.filter((c) => idx(c) === -1);
-    if (missing.length > 0) throw new Error(`Missing required CSV columns: ${missing.join(', ')}`);
+    if (missing.length > 0) {
+      throw new Error(
+        `CSV missing required column(s): ${missing.map((m) => friendlyNames[m] || m).join(', ')}.`
+      );
+    }
 
     let inserted = 0;
     let updated = 0;
+    let subjectsUpserted = 0;
     const errors: Array<{ row: number; error: string }> = [];
 
     lines.slice(1).forEach((line, i) => {
-      const cells = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      const cells = parseCsvLine(line);
+      if (cells.every((c) => c === '')) return;
       try {
-        const subj = cells[idx('subject_code')].toUpperCase();
-        const prog = cells[idx('program')].toUpperCase() as 'BSCS' | 'BSIT';
-        const yl = Number(cells[idx('year_level')]);
-        const sec = cells[idx('section')].toUpperCase() as 'A' | 'B' | 'C' | 'D';
-        const size = Number(cells[idx('enrollee_size')]);
-        if (!subj || (prog !== 'BSCS' && prog !== 'BSIT') || !yl || !size) {
-          throw new Error('Invalid program, year level, or enrollee size.');
+        const subj = (cells[idx('subject_code')] || '').toUpperCase();
+        const description = cells[idx('description')] || '';
+        const sectionCodeRaw = cells[idx('section_code')] || '';
+        if (!subj) throw new Error('Subject Code is required.');
+        if (!description) throw new Error('Description is required.');
+
+        const secMatch = sectionCodeRaw.match(/^(BSCS|BSIT)\s+(\d+)-([A-Z])$/i);
+        if (!secMatch) {
+          throw new Error(
+            `Invalid Section Code '${sectionCodeRaw}'. Expected format like 'BSCS 1-A' or 'BSIT 2-B'.`
+          );
         }
-        const offId = `OFF-${semesterId}-${prog}${yl}${sec}-${subj}`;
+        const prog = secMatch[1].toUpperCase() as 'BSCS' | 'BSIT';
+        const secYear = Number(secMatch[2]);
+        const sec = secMatch[3].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+
+        const rawYlKey = (cells[idx('year_level')] || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const yl = YEAR_MAP[rawYlKey] ?? secYear;
+        if (yl < 1 || yl > 4) throw new Error(`Invalid Year Level '${cells[idx('year_level')]}'.`);
+
+        const lec = Number(cells[idx('lec')]);
+        const lab = Number(cells[idx('lab')]);
+        const units = Number(cells[idx('units')]);
+        if (Number.isNaN(lec) || Number.isNaN(lab) || Number.isNaN(units)) {
+          throw new Error('Lec, Lab, and Units must be numeric.');
+        }
+
+        const rawSize = idx('enrollee_size') !== -1 ? (cells[idx('enrollee_size')] || '').trim() : '';
+        const enrolleeSize: number | null = rawSize !== '' ? Number(rawSize) : null;
+        if (enrolleeSize !== null && (Number.isNaN(enrolleeSize) || enrolleeSize < 1 || enrolleeSize > 200)) {
+          throw new Error(`Invalid Enrollee Size '${rawSize}'.`);
+        }
+
+        const isLockedVal = idx('is_locked') !== -1 ? (cells[idx('is_locked')] || '').toLowerCase() : '';
+        const isLocked = isLockedVal === 'true' || isLockedVal === '1' || isLockedVal === 'yes';
+        const mergeGroupId = idx('merge_group_id') !== -1 ? cells[idx('merge_group_id')] || null : null;
+
+        // Auto-upsert subject into master subjects list
+        const requiresLab = lab > 0;
+        const isPeOrGym =
+          !requiresLab && (subj.startsWith('PAF') || description.toUpperCase().includes('PATHFIT'));
+        const weeklyHours: 2 | 3 | 5 = lab > 0 ? 5 : units === 2 ? 2 : 3;
+
+        const existingSubjIdx = this.subjects.findIndex((s) => s.subject_code.toUpperCase() === subj);
+        const prevSubj = existingSubjIdx >= 0 ? this.subjects[existingSubjIdx] : null;
+        let subjProgram: Subject['program'];
+        if (prevSubj) {
+          subjProgram =
+            (prevSubj.program === 'BSCS' || prevSubj.program === 'BSIT') && prevSubj.program !== prog
+              ? 'BOTH'
+              : prevSubj.program;
+        } else {
+          subjProgram = GED_PREFIXES.some((p) => subj.startsWith(p)) ? 'GED' : prog;
+        }
+        const subjRec: Subject = {
+          subject_code: subj,
+          subject_name: description,
+          program: subjProgram,
+          lec_units: lec,
+          lab_units: lab,
+          total_units: units,
+          weekly_hours: weeklyHours,
+          requires_lab: requiresLab,
+          is_pe_or_gym: isPeOrGym,
+          mergeable_equivalents: prevSubj ? [...prevSubj.mergeable_equivalents] : [],
+        };
+        if (existingSubjIdx >= 0) {
+          this.subjects[existingSubjIdx] = subjRec;
+        } else {
+          this.subjects.push(subjRec);
+        }
+        subjectsUpserted += 1;
+
+        const rawOffId = idx('offering_id') !== -1 ? cells[idx('offering_id')] : '';
+        const offId = (rawOffId || `OFF-${semesterId}-${prog}${yl}${sec}-${subj}`).replace(
+          /[^A-Za-z0-9_-]/g,
+          ''
+        );
         const existingIdx = this.offerings.findIndex((o) => o.offering_id === offId);
         const rec: SectionOffering = {
           offering_id: offId,
@@ -1399,9 +1566,9 @@ class FallbackStore {
           year_level: yl,
           section: sec,
           section_code: `${prog} ${yl}-${sec}`,
-          enrollee_size: size,
-          is_locked: idx('is_locked') !== -1 && cells[idx('is_locked')]?.toLowerCase() === 'true',
-          merge_group_id: idx('merge_group_id') !== -1 ? cells[idx('merge_group_id')] || null : null,
+          enrollee_size: enrolleeSize,
+          is_locked: isLocked,
+          merge_group_id: mergeGroupId,
         };
         if (existingIdx >= 0) {
           this.offerings[existingIdx] = rec;
@@ -1415,7 +1582,13 @@ class FallbackStore {
       }
     });
 
-    return { semester_id: semesterId, inserted, updated, errors };
+    return {
+      semester_id: semesterId,
+      inserted,
+      updated,
+      subjects_upserted: subjectsUpserted,
+      errors,
+    };
   }
 
   exportCsvText(semesterId: string): string {
@@ -1456,7 +1629,7 @@ class FallbackStore {
         esc(b.subject_codes.join(' / ')),
         esc(b.subject_codes.map((c) => subjMap.get(c) ?? c).join(' / ')),
         esc(b.section_codes.join(', ')),
-        b.combined_enrollee_size,
+        b.combined_enrollee_size ?? '',
         esc(b.day_pattern),
         esc(b.start_time),
         esc(b.end_time),

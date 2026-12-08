@@ -72,7 +72,7 @@ export interface SectionOffering {
   year_level: number;
   section: 'A' | 'B' | 'C' | 'D';
   section_code: string;
-  enrollee_size: number;
+  enrollee_size: number | null;
   is_locked: boolean;
   merge_group_id: string | null;
 }
@@ -84,7 +84,7 @@ export interface ScheduleBlock {
   offering_ids: string[];
   subject_codes: string[];
   section_codes: string[];
-  combined_enrollee_size: number;
+  combined_enrollee_size: number | null;
   instructor_id: string;
   room_code: string;
   day_pattern: DayPattern;
@@ -151,6 +151,7 @@ export interface CsvImportResponse {
   semester_id: string;
   inserted: number;
   updated: number;
+  subjects_upserted?: number;
   errors: Array<{ row: number; error: string }>;
 }
 

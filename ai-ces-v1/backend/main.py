@@ -467,15 +467,46 @@ async def delete_offering(offering_id: str):
         raise HTTPException(status_code=404, detail=f"Offering '{offering_id}' not found.")
 
 
+_YEAR_LEVEL_MAP: dict[str, int] = {
+    "first year": 1,
+    "1st year": 1,
+    "1": 1,
+    "second year": 2,
+    "2nd year": 2,
+    "2": 2,
+    "third year": 3,
+    "3rd year": 3,
+    "3": 3,
+    "fourth year": 4,
+    "4th year": 4,
+    "4": 4,
+}
+
+_SECTION_CODE_RE = re.compile(r"^(BSCS|BSIT)\s+(\d+)-([A-Z])$", re.IGNORECASE)
+_GED_PREFIXES = ("GED", "GEE", "REL", "FIL", "NST", "PAF")
+
+
+def _normalize_csv_header(name: str) -> str:
+    return re.sub(r"[\s_]+", "_", name.strip().lower())
+
+
+def _parse_year_level(raw: str) -> Optional[int]:
+    key = re.sub(r"\s+", " ", raw.strip().lower())
+    return _YEAR_LEVEL_MAP.get(key)
+
+
 @app.post("/api/import/offerings-csv")
 async def import_offerings_csv(
     semester_id: str = Query(..., min_length=3, max_length=48),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
     """
-    Import section offerings from a CSV file.
-    Expected columns:
-      subject_code, program, year_level, section, enrollee_size[, is_locked, merge_group_id]
+    Import section offerings from a CSV file using the approved 7-column format:
+      Year Level,Subject Code,Description,Section Code,Lec,Lab,Units
+    Optional columns (if present):
+      Enrollee Size, Is Locked, Merge Group ID, Offering ID
+    Auto-upserts every subject into the `subjects` collection so offerings never
+    require pre-existing Master Data entries before import.
     """
     await _ensure_semester_exists(semester_id)
 
@@ -495,30 +526,122 @@ async def import_offerings_csv(
     if not reader.fieldnames:
         raise HTTPException(status_code=400, detail="CSV file has no header row.")
 
-    required_cols = {"subject_code", "program", "year_level", "section", "enrollee_size"}
-    present_cols = {c.strip().lower() for c in reader.fieldnames if c}
+    required_cols = {
+        "year_level",
+        "subject_code",
+        "description",
+        "section_code",
+        "lec",
+        "lab",
+        "units",
+    }
+    present_cols = {_normalize_csv_header(c) for c in reader.fieldnames if c}
     missing = required_cols - present_cols
     if missing:
+        friendly_names = {
+            "year_level": "Year Level",
+            "subject_code": "Subject Code",
+            "description": "Description",
+            "section_code": "Section Code",
+            "lec": "Lec",
+            "lab": "Lab",
+            "units": "Units",
+        }
+        missing_display = ", ".join(friendly_names[c] for c in sorted(missing))
         raise HTTPException(
             status_code=400,
-            detail=f"CSV missing required column(s): {', '.join(sorted(missing))}.",
+            detail=f"CSV missing required column(s): {missing_display}.",
         )
 
     db = db_manager.get_db()
+    existing_subjects_list = await db["subjects"].find().to_list(length=None)
+    existing_subjects: dict[str, dict[str, Any]] = {
+        s["subject_code"].upper(): s for s in existing_subjects_list
+    }
+
     inserted = 0
     updated = 0
+    subjects_upserted = 0
     errors: list[dict[str, Any]] = []
 
     for row_num, raw_row in enumerate(reader, start=2):
-        row = {k.strip().lower(): (v.strip() if isinstance(v, str) else "") for k, v in raw_row.items() if k}
+        row = {
+            _normalize_csv_header(k): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k
+        }
+        # Skip completely blank trailing lines
+        if not any(row.values()):
+            continue
+
         try:
             subj = row["subject_code"].upper()
-            prog = row["program"].upper()
-            yl = int(row["year_level"])
-            sec = row["section"].upper()
-            size = int(row["enrollee_size"])
+            description = row["description"]
+            section_code_raw = row["section_code"]
+            if not subj:
+                raise ValueError("Subject Code is required.")
+            if not description:
+                raise ValueError("Description is required.")
+
+            sec_match = _SECTION_CODE_RE.match(section_code_raw)
+            if not sec_match:
+                raise ValueError(
+                    f"Invalid Section Code '{section_code_raw}'. Expected format like 'BSCS 1-A' or 'BSIT 2-B'."
+                )
+            prog = sec_match.group(1).upper()
+            sec_year = int(sec_match.group(2))
+            sec = sec_match.group(3).upper()
+
+            parsed_yl = _parse_year_level(row["year_level"])
+            yl = parsed_yl if parsed_yl is not None else sec_year
+
+            lec_units = int(row["lec"])
+            lab_units = int(row["lab"])
+            total_units = int(row["units"])
+
+            raw_enrollee = row.get("enrollee_size", "")
+            enrollee_size: Optional[int] = int(raw_enrollee) if raw_enrollee != "" else None
             is_locked = row.get("is_locked", "false").lower() in ("true", "1", "yes")
             mg = row.get("merge_group_id") or None
+
+            # Auto-upsert subject into master `subjects` collection
+            requires_lab = lab_units > 0
+            is_pe_or_gym = (not requires_lab) and (
+                subj.startswith("PAF") or "PATHFIT" in description.upper()
+            )
+            weekly_hours = 5 if lab_units > 0 else (2 if total_units == 2 else 3)
+
+            prev_subj = existing_subjects.get(subj)
+            if prev_subj:
+                prev_prog = prev_subj.get("program", prog)
+                if prev_prog in ("BSCS", "BSIT") and prev_prog != prog:
+                    subj_program = "BOTH"
+                else:
+                    subj_program = prev_prog
+                mergeable_eq = list(prev_subj.get("mergeable_equivalents") or [])
+            else:
+                subj_program = "GED" if subj.startswith(_GED_PREFIXES) else prog
+                mergeable_eq = []
+
+            subj_model = SubjectCreate(
+                subject_code=subj,
+                subject_name=description,
+                program=subj_program,  # type: ignore[arg-type]
+                lec_units=lec_units,
+                lab_units=lab_units,
+                total_units=total_units,
+                weekly_hours=weekly_hours,  # type: ignore[arg-type]
+                requires_lab=requires_lab,
+                is_pe_or_gym=is_pe_or_gym,
+                mergeable_equivalents=mergeable_eq,
+            )
+            subj_doc = subj_model.model_dump()
+            await db["subjects"].replace_one(
+                {"subject_code": subj_doc["subject_code"]}, subj_doc, upsert=True
+            )
+            existing_subjects[subj] = subj_doc
+            subjects_upserted += 1
+
             off_id = row.get("offering_id") or f"OFF-{semester_id}-{prog}{yl}{sec}-{subj}"
             off_id = re.sub(r"[^A-Za-z0-9_-]", "", off_id)
 
@@ -529,7 +652,8 @@ async def import_offerings_csv(
                 program=prog,  # type: ignore[arg-type]
                 year_level=yl,
                 section=sec,  # type: ignore[arg-type]
-                enrollee_size=size,
+                section_code=f"{prog} {yl}-{sec}",
+                enrollee_size=enrollee_size,
                 is_locked=is_locked,
                 merge_group_id=mg,
             )
@@ -548,6 +672,7 @@ async def import_offerings_csv(
         "semester_id": semester_id,
         "inserted": inserted,
         "updated": updated,
+        "subjects_upserted": subjects_upserted,
         "errors": errors,
     }
 
@@ -844,7 +969,12 @@ async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
         offering_ids = list(dict.fromkeys(oid for b in blocks_to_merge for oid in b["offering_ids"]))
         subject_codes = list(dict.fromkeys(sc for b in blocks_to_merge for sc in b["subject_codes"]))
         section_codes = list(dict.fromkeys(sc for b in blocks_to_merge for sc in b["section_codes"]))
-        combined_size = sum(int(b["combined_enrollee_size"]) for b in blocks_to_merge)
+        known_sizes = [
+            int(b["combined_enrollee_size"])
+            for b in blocks_to_merge
+            if b.get("combined_enrollee_size") is not None
+        ]
+        combined_size: Optional[int] = sum(known_sizes) if known_sizes else None
 
         room_code = (payload.room_code or anchor["room_code"]).upper()
         instructor_id = payload.instructor_id or anchor["instructor_id"]
@@ -855,7 +985,7 @@ async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
         room = rooms_by_code.get(room_code)
         if not room:
             raise HTTPException(status_code=400, detail=f"Room '{room_code}' not found.")
-        if combined_size > int(room["student_capacity"]):
+        if combined_size is not None and combined_size > int(room["student_capacity"]):
             raise HTTPException(
                 status_code=422,
                 detail=(
@@ -905,8 +1035,13 @@ async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
 
         room_code = payload.room_code.upper()
         room = rooms_by_code.get(room_code)
-        combined_size = sum(int(o["enrollee_size"]) for o in offs)
-        if not room or combined_size > int(room["student_capacity"]):
+        known_off_sizes = [
+            int(o["enrollee_size"]) for o in offs if o.get("enrollee_size") is not None
+        ]
+        combined_size: Optional[int] = sum(known_off_sizes) if known_off_sizes else None
+        if not room:
+            raise HTTPException(status_code=400, detail=f"Room '{room_code}' not found.")
+        if combined_size is not None and combined_size > int(room["student_capacity"]):
             raise HTTPException(
                 status_code=422,
                 detail=f"Room '{room_code}' cannot accommodate combined size of {combined_size} enrollees.",
@@ -1175,7 +1310,7 @@ async def export_schedule(
                 _safe_csv_cell(" / ".join(subj_codes)),
                 _safe_csv_cell(" / ".join(titles)),
                 _safe_csv_cell(", ".join(blk.get("section_codes") or [])),
-                blk["combined_enrollee_size"],
+                blk["combined_enrollee_size"] if blk.get("combined_enrollee_size") is not None else "",
                 _safe_csv_cell(blk["day_pattern"]),
                 _safe_csv_cell(blk.get("start_time") or slot_to_time_str(blk["start_slot"])),
                 _safe_csv_cell(blk.get("end_time") or slot_to_time_str(blk["end_slot"])),

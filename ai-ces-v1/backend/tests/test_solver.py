@@ -433,3 +433,232 @@ def test_split_availability_windows_and_instructor_unavailable_conflict():
     conflicts = validate_schedule(bad_blocks, instructors, rooms, subjects)
     assert any(c.type == "INSTRUCTOR_UNAVAILABLE" for c in conflicts)
 
+
+def test_instructor_forte_mismatch_is_soft_warning_and_preserved_by_auto_resolve():
+    rooms = [
+        {"room_code": "M-B101", "room_type": "Lecture", "student_capacity": 45},
+        {"room_code": "M-B102", "room_type": "Lecture", "student_capacity": 45},
+    ]
+    subjects = [
+        {
+            "subject_code": "GED105",
+            "subject_name": "Readings in Philippine History",
+            "program": "GED",
+            "lec_units": 3,
+            "lab_units": 0,
+            "total_units": 3,
+            "weekly_hours": 3,
+            "requires_lab": False,
+            "is_pe_or_gym": False,
+            "mergeable_equivalents": [],
+        },
+        {
+            "subject_code": "CSM999X",
+            "subject_name": "Special Topics in Quantum Computing",
+            "program": "BSCS",
+            "lec_units": 3,
+            "lab_units": 0,
+            "total_units": 3,
+            "weekly_hours": 3,
+            "requires_lab": False,
+            "is_pe_or_gym": False,
+            "mergeable_equivalents": [],
+        },
+    ]
+    instructors = [
+        {
+            "instructor_id": "INS-A",
+            "name": "Prof. Forte Match",
+            "employment_type": "Full-Time",
+            "max_regular_loads": 8,
+            "allow_extra_load": True,
+            "subject_forte": ["GED105"],
+            "available_days": ["MTH", "TF"],
+            "preferred_time_windows": [
+                {"day_pattern": "MTH", "start_time": "07:00", "end_time": "17:00"},
+                {"day_pattern": "TF", "start_time": "07:00", "end_time": "17:00"},
+            ],
+        },
+        {
+            "instructor_id": "INS-B",
+            "name": "Prof. General Fallback",
+            "employment_type": "Full-Time",
+            "max_regular_loads": 8,
+            "allow_extra_load": True,
+            "subject_forte": ["GED107"],
+            "available_days": ["MTH", "TF"],
+            "preferred_time_windows": [
+                {"day_pattern": "MTH", "start_time": "07:00", "end_time": "17:00"},
+                {"day_pattern": "TF", "start_time": "07:00", "end_time": "17:00"},
+            ],
+        },
+    ]
+    # CSM999X is not in ANY instructor's subject_forte — solver must still succeed with a WARNING
+    offerings = [
+        {
+            "offering_id": "OFF-FORTE-1",
+            "semester_id": "SEM-FORTE",
+            "subject_code": "GED105",
+            "program": "BSCS",
+            "year_level": 1,
+            "section": "A",
+            "section_code": "BSCS 1-A",
+            "enrollee_size": 30,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+        {
+            "offering_id": "OFF-FORTE-2",
+            "semester_id": "SEM-FORTE",
+            "subject_code": "CSM999X",
+            "program": "BSCS",
+            "year_level": 4,
+            "section": "A",
+            "section_code": "BSCS 4-A",
+            "enrollee_size": 25,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+    ]
+
+    gen = generate_schedule(
+        semester_id="SEM-FORTE",
+        offerings=offerings,
+        existing_blocks=[],
+        instructors=instructors,
+        rooms=rooms,
+        subjects=subjects,
+        enable_auto_merge=False,
+        max_time_seconds=10.0,
+    )
+    assert gen["metrics"]["conflicts_remaining"] == 0
+    assert len(gen["blocks"]) == 2
+
+    # GED105 must strongly prefer INS-A (who has GED105 in forte)
+    ged_block = next(b for b in gen["blocks"] if b["subject_codes"] == ["GED105"])
+    assert ged_block["instructor_id"] == "INS-A"
+
+    # CSM999X fell back cleanly and emits INSTRUCTOR_FORTE_MISMATCH with severity == "WARNING"
+    forte_warnings = [c for c in gen["conflicts"] if c.type == "INSTRUCTOR_FORTE_MISMATCH"]
+    assert len(forte_warnings) == 1
+    assert forte_warnings[0].severity == "WARNING"
+    assert forte_warnings[0].message.startswith("Warning:")
+
+    # Manual override assigning INS-B (non-forte) to GED105 emits WARNING and is preserved by auto_resolve
+    manual_blocks = copy.deepcopy(gen["blocks"])
+    manual_ged = next(b for b in manual_blocks if b["subject_codes"] == ["GED105"])
+    manual_ged["instructor_id"] = "INS-B"
+    manual_ged["source"] = "MANUAL_OVERRIDE"
+
+    manual_conflicts = validate_schedule(manual_blocks, instructors, rooms, subjects)
+    assert [c for c in manual_conflicts if c.severity in ("CRITICAL", "HIGH")] == []
+    assert all(
+        c.severity == "WARNING"
+        for c in manual_conflicts
+        if c.type == "INSTRUCTOR_FORTE_MISMATCH"
+    )
+
+    # Auto-resolve with only WARNINGs must keep manual assignment untouched (0 moves)
+    resolved = auto_resolve_schedule(
+        semester_id="SEM-FORTE",
+        existing_blocks=manual_blocks,
+        instructors=instructors,
+        rooms=rooms,
+        subjects=subjects,
+        max_time_seconds=10.0,
+    )
+    assert resolved["metrics"]["blocks_moved"] == 0
+    resolved_ged = next(b for b in resolved["blocks"] if b["subject_codes"] == ["GED105"])
+    assert resolved_ged["instructor_id"] == "INS-B"
+
+
+def test_optional_enrollee_size_schedules_without_overcapacity():
+    rooms = [
+        {"room_code": "M-B101", "room_type": "Lecture", "student_capacity": 15},
+        {"room_code": "M-GYM", "room_type": "Gymnasium", "student_capacity": 150},
+    ]
+    subjects = [
+        {
+            "subject_code": "MTH200_BC",
+            "subject_name": "Calculus with Analytic Geometry",
+            "program": "BSCS",
+            "lec_units": 0,
+            "lab_units": 0,
+            "total_units": 0,
+            "weekly_hours": 3,
+            "requires_lab": False,
+            "is_pe_or_gym": False,
+            "mergeable_equivalents": [],
+        },
+        {
+            "subject_code": "PAF102",
+            "subject_name": "PATHFit 2 - Exercise-based Fitness Activities",
+            "program": "GED",
+            "lec_units": 2,
+            "lab_units": 0,
+            "total_units": 2,
+            "weekly_hours": 2,
+            "requires_lab": False,
+            "is_pe_or_gym": True,
+            "mergeable_equivalents": [],
+        },
+    ]
+    instructors = [
+        {
+            "instructor_id": "INS-OPT",
+            "name": "Prof. Optional Size",
+            "employment_type": "Full-Time",
+            "max_regular_loads": 8,
+            "allow_extra_load": True,
+            "subject_forte": ["MTH200_BC", "PAF102"],
+            "available_days": ["MTH", "TF", "W"],
+            "preferred_time_windows": [
+                {"day_pattern": "MTH", "start_time": "07:00", "end_time": "17:00"},
+                {"day_pattern": "TF", "start_time": "07:00", "end_time": "17:00"},
+                {"day_pattern": "W", "start_time": "07:00", "end_time": "17:00"},
+            ],
+        }
+    ]
+    offerings = [
+        {
+            "offering_id": "OFF-OPT-1",
+            "semester_id": "SEM-OPT",
+            "subject_code": "MTH200_BC",
+            "program": "BSCS",
+            "year_level": 1,
+            "section": "A",
+            "section_code": "BSCS 1-A",
+            "enrollee_size": None,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+        {
+            "offering_id": "OFF-OPT-2",
+            "semester_id": "SEM-OPT",
+            "subject_code": "PAF102",
+            "program": "BSCS",
+            "year_level": 1,
+            "section": "A",
+            "section_code": "BSCS 1-A",
+            "enrollee_size": None,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+    ]
+
+    gen = generate_schedule(
+        semester_id="SEM-OPT",
+        offerings=offerings,
+        existing_blocks=[],
+        instructors=instructors,
+        rooms=rooms,
+        subjects=subjects,
+        enable_auto_merge=True,
+        max_time_seconds=10.0,
+    )
+    assert gen["metrics"]["conflicts_remaining"] == 0
+    assert len(gen["blocks"]) == 2
+    assert all(b["combined_enrollee_size"] is None for b in gen["blocks"])
+    assert not any(c.type == "ROOM_OVERCAPACITY" for c in gen["conflicts"])
+
+

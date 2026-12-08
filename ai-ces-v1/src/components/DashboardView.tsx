@@ -50,7 +50,7 @@ interface DashboardViewProps {
     offering_ids: string[];
     subject_codes: string[];
     section_codes: string[];
-    combined_enrollee_size: number;
+    combined_enrollee_size: number | null;
     instructor_id: string;
     room_code: string;
     day_pattern: DayPattern;
@@ -101,7 +101,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [program, setProgram] = useState<'BSCS' | 'BSIT'>('BSIT');
   const [yearLevel, setYearLevel] = useState<number>(1);
   const [section, setSection] = useState<'A' | 'B' | 'C'>('B');
-  const [enrolleeSize, setEnrolleeSize] = useState<number>(36);
+  const [enrolleeSize, setEnrolleeSize] = useState<string>('');
   const [dayPattern, setDayPattern] = useState<DayPattern>('MTH');
   const [startSlot, setStartSlot] = useState<number>(4); // 09:00 AM
   const [roomCode, setRoomCode] = useState<string>(rooms[0]?.room_code || 'M-B101');
@@ -158,11 +158,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const handleDownloadSampleCsv = () => {
     const sample = [
-      'subject_code,program,year_level,section,enrollee_size,is_locked,merge_group_id',
-      'CSM121N,BSCS,1,A,35,false,',
-      'GED109,BSCS,2,A,18,false,MG-TECHWRIT-2A',
-      'ICT227N,BSIT,2,A,20,false,MG-TECHWRIT-2A',
-      'PAF102,BSIT,1,A,38,true,MG-PAF102',
+      'Year Level,Subject Code,Description,Section Code,Lec,Lab,Units',
+      'First Year,MTH200_BC,Calculus with Analytic Geometry,BSCS 1-A,0,0,0',
+      'First Year,CSM122N,Computer Graphics Design,BSCS 1-A,2,1,3',
+      'First Year,PAF102,PATHFit 2 - Exercise-based Fitness Activities,BSCS 1-A,2,0,2',
+      'Second Year,GED109,Technical Report Writing,BSCS 2-A,3,0,3',
     ].join('\n');
     const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -184,6 +184,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const matchedOffering = offerings.find(
         (o) => o.subject_code === selectedSubject.subject_code && o.section_code === sectionCode
       );
+      const parsedEnrollees =
+        enrolleeSize.trim() !== '' ? Number(enrolleeSize) : null;
       await onCreateLockedBlock({
         offering_ids: [
           matchedOffering?.offering_id ||
@@ -191,7 +193,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         ],
         subject_codes: [selectedSubject.subject_code],
         section_codes: [sectionCode],
-        combined_enrollee_size: enrolleeSize,
+        combined_enrollee_size:
+          parsedEnrollees !== null && !Number.isNaN(parsedEnrollees) ? parsedEnrollees : null,
         instructor_id: instructorId,
         room_code: roomCode,
         day_pattern: effectiveDay,
@@ -448,7 +451,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {uploadingCsv ? 'Uploading & validating CSV...' : 'Choose .CSV Offerings File'}
               </span>
               <span className="text-xs text-slate-500 mt-1 font-mono">
-                subject_code, program, year_level, section, enrollee_size
+                Year Level, Subject Code, Description, Section Code, Lec, Lab, Units
               </span>
             </label>
 
@@ -466,9 +469,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   Import Complete
                 </div>
                 <div className="mt-1 font-mono tabular-nums text-emerald-800">
-                  Inserted: {csvResult.inserted} · Updated: {csvResult.updated} · Errors:{' '}
-                  {csvResult.errors.length}
+                  Inserted: {csvResult.inserted} · Updated: {csvResult.updated}
+                  {csvResult.subjects_upserted !== undefined
+                    ? ` · Subjects Synced: ${csvResult.subjects_upserted}`
+                    : ''}{' '}
+                  · Errors: {csvResult.errors.length}
                 </div>
+                {csvResult.errors.length > 0 && (
+                  <ul className="mt-2 space-y-0.5 text-[11px] text-rose-800 list-disc list-inside">
+                    {csvResult.errors.slice(0, 3).map((e) => (
+                      <li key={e.row}>
+                        Row {e.row}: {e.error}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </div>
@@ -592,15 +607,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
               <div>
                 <label htmlFor="lock-size" className="block text-xs font-medium text-slate-600 mb-1">
-                  Enrollees
+                  Enrollees (optional)
                 </label>
                 <input
                   id="lock-size"
                   type="number"
                   min={1}
-                  max={150}
+                  max={250}
+                  placeholder="Optional"
                   value={enrolleeSize}
-                  onChange={(e) => setEnrolleeSize(Number(e.target.value) || 30)}
+                  onChange={(e) => setEnrolleeSize(e.target.value)}
                   className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md"
                 />
               </div>
@@ -723,7 +739,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {blk.start_time} – {blk.end_time}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {blk.combined_enrollee_size}
+                        {blk.combined_enrollee_size ?? '—'}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <button

@@ -781,7 +781,7 @@ export default function App() {
       offering_ids: string[];
       subject_codes: string[];
       section_codes: string[];
-      combined_enrollee_size: number;
+      combined_enrollee_size: number | null;
       instructor_id: string;
       room_code: string;
       day_pattern: DayPattern;
@@ -841,7 +841,7 @@ export default function App() {
         day_pattern: DayPattern;
         start_slot: number;
         end_slot: number;
-        combined_enrollee_size: number;
+        combined_enrollee_size: number | null;
         is_locked: boolean;
       }>
     ) => {
@@ -890,7 +890,10 @@ export default function App() {
               end_slot: nextEnd,
               start_time: slotToTimeStr(nextStart),
               end_time: slotToTimeStr(nextEnd),
-              combined_enrollee_size: patch.combined_enrollee_size ?? b.combined_enrollee_size,
+              combined_enrollee_size:
+                patch.combined_enrollee_size !== undefined
+                  ? patch.combined_enrollee_size
+                  : b.combined_enrollee_size,
               is_locked: nextLocked,
               source: nextSource,
             }
@@ -961,9 +964,13 @@ export default function App() {
         throw new Error('Cannot merge Hard-Locked blocks. Unlock them first.');
       }
 
-      const combinedSize = targets.reduce((acc, t) => acc + t.combined_enrollee_size, 0);
+      const knownSizes = targets
+        .map((t) => t.combined_enrollee_size)
+        .filter((sz): sz is number => sz != null);
+      const combinedSize: number | null =
+        knownSizes.length > 0 ? knownSizes.reduce((acc, sz) => acc + sz, 0) : null;
       const targetRoom = rooms.find((r) => r.room_code === payload.room_code);
-      if (targetRoom && combinedSize > targetRoom.student_capacity) {
+      if (targetRoom && combinedSize != null && combinedSize > targetRoom.student_capacity) {
         throw new Error(
           `Combined enrollees (${combinedSize}) exceed room ${targetRoom.room_code} capacity (${targetRoom.student_capacity}).`
         );
@@ -1015,8 +1022,17 @@ export default function App() {
   const handleImportCsv = useCallback(
     async (file: File): Promise<CsvImportResponse> => {
       const res = await aicesApi.importOfferingsCsv(activeSemesterId, file);
-      await refreshMetadataAndRevalidate(activeSemesterId);
-      showToast('success', `Imported ${res.inserted} offerings (${res.updated} updated).`);
+      const [subjList] = await Promise.all([
+        aicesApi.listSubjects(),
+        refreshMetadataAndRevalidate(activeSemesterId),
+      ]);
+      setSubjects(subjList);
+      showToast(
+        'success',
+        `Imported ${res.inserted} offerings (${res.updated} updated${
+          res.subjects_upserted ? `, ${res.subjects_upserted} subjects synced` : ''
+        }).`
+      );
       return res;
     },
     [activeSemesterId, refreshMetadataAndRevalidate, showToast]

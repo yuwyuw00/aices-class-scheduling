@@ -8,7 +8,7 @@ Checks every hard & soft constraint across a semester's schedule blocks:
 4. Room capacity (`combined_enrollee_size <= room.student_capacity`)
 5. Room type compatibility (PE -> Gymnasium, Lab -> Laboratory, Non-PE != Gymnasium)
 6. Session duration validity for (day_pattern, weekly_hours) & 07:00 AM–09:00 PM bounds
-7. Instructor day availability, preferred time windows, and subject_forte qualification
+7. Instructor day availability & preferred time windows (hard CRITICAL); subject_forte (soft WARNING)
 8. Instructor load & unit caps:
    - Part-Time: strictly <= 5 loads (15 units) -> CRITICAL if exceeded
    - Full-Time: <= 8 loads (24 units) regular cap; >8 tagged Extra Load (WARNING if
@@ -296,9 +296,10 @@ def validate_schedule(
                 )
             )
         else:
-            size = int(blk.get("combined_enrollee_size", 0))
+            raw_size = blk.get("combined_enrollee_size")
             cap = int(room["student_capacity"])
-            if size > cap:
+            if raw_size is not None and int(raw_size) > cap:
+                size = int(raw_size)
                 conflicts.append(
                     ConflictItem(
                         conflict_id=f"CONF-CAP-{b_id}",
@@ -404,10 +405,10 @@ def validate_schedule(
                     ConflictItem(
                         conflict_id=f"CONF-FORTE-{b_id}",
                         type="INSTRUCTOR_FORTE_MISMATCH",
-                        severity="HIGH",
+                        severity="WARNING",
                         affected_block_ids=[b_id],
                         message=(
-                            f"{ins['name']} is not qualified in subject_forte for {subj_label}."
+                            f"Warning: {ins['name']} does not list {subj_label} in their subject forte."
                         ),
                     )
                 )

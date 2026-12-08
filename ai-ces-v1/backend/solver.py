@@ -48,7 +48,7 @@ class SchedulingUnit:
     offering_ids: list[str]
     subject_codes: list[str]
     section_codes: list[str]
-    combined_enrollee_size: int
+    combined_enrollee_size: Optional[int]
     weekly_hours: int
     unit_credits: int
     requires_lab: bool
@@ -69,7 +69,10 @@ class SolverInfeasibleError(RuntimeError):
 
 
 def _room_compatible(room: dict[str, Any], unit: SchedulingUnit) -> bool:
-    if int(room["student_capacity"]) < unit.combined_enrollee_size:
+    if (
+        unit.combined_enrollee_size is not None
+        and int(room["student_capacity"]) < unit.combined_enrollee_size
+    ):
         return False
     r_type = room["room_type"]
     if unit.is_pe_or_gym:
@@ -122,7 +125,8 @@ def _unit_from_offerings(
     unit_credits = max(int(s["total_units"]) for s in subj_objs)
     requires_lab = any(bool(s.get("requires_lab")) for s in subj_objs)
     is_pe_or_gym = any(bool(s.get("is_pe_or_gym")) for s in subj_objs)
-    combined_size = sum(int(o["enrollee_size"]) for o in offerings_group)
+    known_sizes = [int(o["enrollee_size"]) for o in offerings_group if o.get("enrollee_size") is not None]
+    combined_size: Optional[int] = sum(known_sizes) if known_sizes else None
     is_merged = len(offerings_group) > 1 or merge_reason is not None
 
     short_tag = uuid.uuid4().hex[:8].upper()
@@ -202,8 +206,9 @@ def _group_unlocked_offerings(
         bucket: list[dict[str, Any]] = []
         bucket_size = 0
         for off in pe_list:
-            sz = int(off["enrollee_size"])
-            if bucket and bucket_size + sz > max_gym_cap:
+            raw_sz = off.get("enrollee_size")
+            sz = int(raw_sz) if raw_sz is not None else 0
+            if bucket and sz > 0 and bucket_size + sz > max_gym_cap:
                 reason = "PATHFIT_SHARED" if len(bucket) > 1 else None
                 units.append(_unit_from_offerings(bucket, subjects_by_code, semester_id, reason))
                 bucket = [off]
@@ -230,10 +235,11 @@ def _group_unlocked_offerings(
         if off_a["offering_id"] in used_ids:
             continue
         subj_a = subjects_by_code.get(off_a["subject_code"].upper())
-        size_a = int(off_a["enrollee_size"])
+        raw_size_a = off_a.get("enrollee_size")
+        size_a = int(raw_size_a) if raw_size_a is not None else None
 
         merged_partner: Optional[dict[str, Any]] = None
-        if subj_a and size_a <= low_enrollment_threshold:
+        if subj_a and size_a is not None and size_a <= low_enrollment_threshold:
             equiv_a = {c.upper() for c in subj_a.get("mergeable_equivalents", [])}
             equiv_a.add(off_a["subject_code"].upper())
             cap_limit = max_lab_cap if subj_a.get("requires_lab") else max_lec_cap
@@ -243,7 +249,10 @@ def _group_unlocked_offerings(
                     continue
                 if off_b["section_code"] == off_a["section_code"]:
                     continue
-                size_b = int(off_b["enrollee_size"])
+                raw_size_b = off_b.get("enrollee_size")
+                if raw_size_b is None:
+                    continue
+                size_b = int(raw_size_b)
                 if size_b > low_enrollment_threshold:
                     continue
                 if size_a + size_b > cap_limit:
@@ -351,34 +360,34 @@ def _solve_units_cpsat(
                 f"for {'/'.join(unit.subject_codes)} ({', '.join(unit.section_codes)})."
             )
 
-        # Qualified instructors (subject_forte matches at least one subject code in unit)
+        # Valid days for weekly_hours intersected with any instructor's availability
+        # (subject_forte is treated as a high-priority soft constraint rather than a hard filter)
         unit_subjs_set = {c.upper() for c in unit.subject_codes}
-        valid_instructors = [
+        forte_instructors = {
             ins["instructor_id"]
             for ins in instructors
             if unit_subjs_set.intersection(c.upper() for c in (ins.get("subject_forte") or []))
-        ]
-        if not valid_instructors:
-            raise SolverInfeasibleError(
-                f"No instructor has {'/'.join(unit.subject_codes)} in subject_forte."
-            )
+        }
 
-        # Valid days for weekly_hours intersected with at least one valid instructor's availability
         base_days = get_valid_days_for_weekly_hours(unit.weekly_hours)
-        valid_days: list[DayPattern] = []
-        for d in base_days:
-            dur = get_duration_slots(d, unit.weekly_hours)
-            if dur is None:
-                continue
-            if any(
-                _instructor_windows_for_day(instructors_by_id[ins_id], d, dur)
-                for ins_id in valid_instructors
-            ):
-                valid_days.append(d)
+        valid_instructors: list[str] = []
+        valid_days_set: set[DayPattern] = set()
+        for ins in instructors:
+            ins_id = ins["instructor_id"]
+            has_any_window = False
+            for d in base_days:
+                dur = get_duration_slots(d, unit.weekly_hours)
+                if dur is not None and _instructor_windows_for_day(ins, d, dur):
+                    has_any_window = True
+                    valid_days_set.add(d)
+            if has_any_window:
+                valid_instructors.append(ins_id)
 
-        if not valid_days:
+        valid_days: list[DayPattern] = [d for d in base_days if d in valid_days_set]
+
+        if not valid_instructors or not valid_days:
             raise SolverInfeasibleError(
-                f"No valid day/time window available among qualified instructors for "
+                f"No valid day/time window available among faculty for "
                 f"{'/'.join(unit.subject_codes)} ({unit.weekly_hours} hrs/wk)."
             )
 
@@ -441,7 +450,7 @@ def _solve_units_cpsat(
 
         model.AddExactlyOne(list(assign_room.values()))
 
-        # Instructor assignment + availability windows
+        # Instructor assignment + availability windows + soft subject_forte preference
         assign_ins: dict[str, cp_model.IntVar] = {}
         for ins_id in valid_instructors:
             ins_obj = instructors_by_id[ins_id]
@@ -449,6 +458,14 @@ def _solve_units_cpsat(
             assign_ins[ins_id] = i_bool
             ins_assigned_vars[ins_id].append(i_bool)
             ins_assigned_units[ins_id].append((i_bool, unit.unit_credits))
+
+            # High-priority soft constraint: strongly prefer instructors listing the subject in forte,
+            # while allowing fallback to any available instructor if no forte match is feasible.
+            # In minimal_perturbation mode, keep penalty smaller than the unchanged-block bonus so
+            # manual non-forte assignments without hard conflicts are preserved.
+            if ins_id not in forte_instructors:
+                forte_penalty = -200 if minimal_perturbation else -600
+                objective_terms.append(forte_penalty * i_bool)
 
             for d in valid_days:
                 dur = get_duration_slots(d, unit.weekly_hours)
@@ -520,7 +537,7 @@ def _solve_units_cpsat(
                 model.AddBoolOr(
                     [same_slot_var.Not(), same_room_var.Not(), same_ins_var.Not()]
                 ).OnlyEnforceIf(unchanged.Not())
-                objective_terms.append(600 * unchanged)
+                objective_terms.append(1000 * unchanged)
 
         unit_vars[unit.unit_id] = {
             "unit": unit,
@@ -778,6 +795,33 @@ def auto_resolve_schedule(
     - Reassigns colliding/invalid unlocked blocks and returns a human-readable `resolution_log`.
     """
     subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    instructors_by_id = {i["instructor_id"]: i for i in instructors}
+
+    # If there are no hard (CRITICAL / HIGH) conflicts, preserve the schedule untouched
+    # (e.g., soft WARNINGs like INSTRUCTOR_FORTE_MISMATCH or Extra Load must not force moves).
+    pre_conflicts = validate_schedule(existing_blocks, instructors, rooms, subjects)
+    pre_hard_conflicts = [c for c in pre_conflicts if c.severity in ("CRITICAL", "HIGH")]
+    if not pre_hard_conflicts:
+        preserved = [dict(b) for b in existing_blocks]
+        tag_extra_load_blocks(preserved, subjects_by_code, instructors_by_id)
+        return {
+            "semester_id": semester_id,
+            "blocks": preserved,
+            "conflicts": pre_conflicts,
+            "metrics": {
+                "status": "OPTIMAL",
+                "solve_time_ms": 0.0,
+                "total_blocks": len(preserved),
+                "locked_blocks": sum(1 for b in preserved if b.get("is_locked")),
+                "merged_blocks": sum(1 for b in preserved if b.get("is_merged")),
+                "extra_load_blocks": sum(1 for b in preserved if b.get("is_extra_load")),
+                "blocks_moved": 0,
+                "conflicts_remaining": 0,
+            },
+            "resolution_log": [
+                "All schedule blocks already satisfied every hard constraint; 0 changes needed."
+            ],
+        }
 
     locked_blocks = [dict(b) for b in existing_blocks if b.get("is_locked")]
     unlocked_blocks = [dict(b) for b in existing_blocks if not b.get("is_locked")]
@@ -809,7 +853,11 @@ def auto_resolve_schedule(
                 offering_ids=list(blk.get("offering_ids") or []),
                 subject_codes=subj_codes,
                 section_codes=list(blk.get("section_codes") or []),
-                combined_enrollee_size=int(blk["combined_enrollee_size"]),
+                combined_enrollee_size=(
+                    int(blk["combined_enrollee_size"])
+                    if blk.get("combined_enrollee_size") is not None
+                    else None
+                ),
                 weekly_hours=max(int(s["weekly_hours"]) for s in subj_objs),
                 unit_credits=max(int(s["total_units"]) for s in subj_objs),
                 requires_lab=any(bool(s.get("requires_lab")) for s in subj_objs),

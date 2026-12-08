@@ -366,7 +366,7 @@ class SectionOfferingBase(BaseModel):
     year_level: int = Field(..., ge=1, le=4)
     section: Literal["A", "B", "C", "D"]
     section_code: Optional[str] = None
-    enrollee_size: int = Field(..., ge=1, le=200)
+    enrollee_size: Optional[int] = Field(default=None, ge=1, le=200)
     is_locked: bool = False
     merge_group_id: Optional[str] = None
 
@@ -417,7 +417,7 @@ class ScheduleBlockBase(BaseModel):
     offering_ids: list[str] = Field(..., min_length=1)
     subject_codes: list[str] = Field(..., min_length=1)
     section_codes: list[str] = Field(..., min_length=1)
-    combined_enrollee_size: int = Field(..., ge=1, le=500)
+    combined_enrollee_size: Optional[int] = Field(default=None, ge=1, le=500)
     instructor_id: str = Field(..., min_length=2, max_length=32)
     room_code: str = Field(..., min_length=2, max_length=32)
     day_pattern: DayPattern
@@ -462,7 +462,7 @@ class ScheduleBlockCreate(BaseModel):
     offering_ids: list[str] = Field(..., min_length=1)
     subject_codes: list[str] = Field(..., min_length=1)
     section_codes: list[str] = Field(..., min_length=1)
-    combined_enrollee_size: int = Field(..., ge=1, le=500)
+    combined_enrollee_size: Optional[int] = Field(default=None, ge=1, le=500)
     instructor_id: str = Field(..., min_length=2, max_length=32)
     room_code: str = Field(..., min_length=2, max_length=32)
     day_pattern: DayPattern

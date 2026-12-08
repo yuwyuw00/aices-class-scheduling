@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { GitMerge, Lock, LockOpen, Trash2, X } from 'lucide-react';
+import { AlertTriangle, GitMerge, Lock, LockOpen, Trash2, X } from 'lucide-react';
 import type {
   DayPattern,
   Instructor,
@@ -35,7 +35,7 @@ interface BlockEditorModalProps {
     offering_ids: string[];
     subject_codes: string[];
     section_codes: string[];
-    combined_enrollee_size: number;
+    combined_enrollee_size: number | null;
     instructor_id: string;
     room_code: string;
     day_pattern: DayPattern;
@@ -54,7 +54,7 @@ interface BlockEditorModalProps {
       day_pattern: DayPattern;
       start_slot: number;
       end_slot: number;
-      combined_enrollee_size: number;
+      combined_enrollee_size: number | null;
       is_locked: boolean;
     }>
   ) => Promise<void>;
@@ -113,8 +113,8 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
   const [section, setSection] = useState<'A' | 'B' | 'C'>('A');
 
   // Shared editable fields
-  const [enrolleeSize, setEnrolleeSize] = useState<number>(
-    initialBlock?.combined_enrollee_size ?? 32
+  const [enrolleeSize, setEnrolleeSize] = useState<string>(
+    initialBlock?.combined_enrollee_size != null ? String(initialBlock.combined_enrollee_size) : ''
   );
   const [instructorId, setInstructorId] = useState<string>(
     initialBlock?.instructor_id || instructors[0]?.instructor_id || 'INS-01'
@@ -157,6 +157,20 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
   const selectedInstructor = instructors.find((i) => i.instructor_id === instructorId);
   const isLockedExisting = isEdit && Boolean(initialBlock?.is_locked) && isLocked;
 
+  const activeSubjectCodes = useMemo(
+    () =>
+      isEdit && initialBlock
+        ? initialBlock.subject_codes.map((c) => c.toUpperCase())
+        : [subjectCode.toUpperCase()],
+    [isEdit, initialBlock, subjectCode]
+  );
+
+  const isInstructorOutsideForte = useMemo(() => {
+    if (!selectedInstructor || activeSubjectCodes.length === 0) return false;
+    const forteSet = new Set((selectedInstructor.subject_forte || []).map((c) => c.toUpperCase()));
+    return !activeSubjectCodes.some((c) => forteSet.has(c));
+  }, [selectedInstructor, activeSubjectCodes]);
+
   const mergeCandidates = useMemo(() => {
     if (!initialBlock) return [];
     return allBlocks.filter(
@@ -165,8 +179,10 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
   }, [allBlocks, initialBlock]);
 
   const partnerBlock = mergeCandidates.find((b) => b.block_id === partnerBlockId);
-  const mergedEnrolleeTotal =
-    (initialBlock?.combined_enrollee_size ?? 0) + (partnerBlock?.combined_enrollee_size ?? 0);
+  const mergedEnrolleeTotal: number | null =
+    initialBlock?.combined_enrollee_size != null || partnerBlock?.combined_enrollee_size != null
+      ? (initialBlock?.combined_enrollee_size ?? 0) + (partnerBlock?.combined_enrollee_size ?? 0)
+      : null;
 
   const handleDayOrSubjectDurationSync = (nextDay: DayPattern, nextStart: number, subj: string) => {
     const subjObj = subjectsByCode.get(subj.toUpperCase());
@@ -193,6 +209,16 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
       return;
     }
 
+    const parsedEnrolleeSize: number | null =
+      enrolleeSize.trim() !== '' ? Number(enrolleeSize) : null;
+    if (
+      parsedEnrolleeSize !== null &&
+      (Number.isNaN(parsedEnrolleeSize) || parsedEnrolleeSize < 1 || parsedEnrolleeSize > 500)
+    ) {
+      setErrorMsg('Enrollee size must be between 1 and 500 (or left blank).');
+      return;
+    }
+
     setSubmitting(true);
     try {
       if (isEdit && initialBlock) {
@@ -202,7 +228,7 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
           day_pattern: DayPattern;
           start_slot: number;
           end_slot: number;
-          combined_enrollee_size: number;
+          combined_enrollee_size: number | null;
           is_locked: boolean;
         }> = { is_locked: isLocked };
 
@@ -212,7 +238,7 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
           patch.day_pattern = dayPattern;
           patch.start_slot = startSlot;
           patch.end_slot = endSlot;
-          patch.combined_enrollee_size = enrolleeSize;
+          patch.combined_enrollee_size = parsedEnrolleeSize;
         }
         await onUpdate(initialBlock.block_id, patch);
       } else {
@@ -227,7 +253,7 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
           ],
           subject_codes: [subjectCode],
           section_codes: [sectionCode],
-          combined_enrollee_size: enrolleeSize,
+          combined_enrollee_size: parsedEnrolleeSize,
           instructor_id: instructorId,
           room_code: roomCode,
           day_pattern: dayPattern,
@@ -457,11 +483,16 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                   onChange={(e) => setInstructorId(e.target.value)}
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-md disabled:opacity-50"
                 >
-                  {instructors.map((i) => (
-                    <option key={i.instructor_id} value={i.instructor_id}>
-                      {i.name} ({i.employment_type} · {i.available_days.join('/')})
-                    </option>
-                  ))}
+                  {instructors.map((i) => {
+                    const forteSet = new Set((i.subject_forte || []).map((c) => c.toUpperCase()));
+                    const inForte = activeSubjectCodes.some((c) => forteSet.has(c));
+                    return (
+                      <option key={i.instructor_id} value={i.instructor_id}>
+                        {i.name} ({i.employment_type} · {i.available_days.join('/')})
+                        {!inForte ? ' — Outside forte' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
                 {selectedInstructor && (
                   <div className="mt-1 text-[11px] font-mono text-slate-500 leading-snug">
@@ -481,6 +512,20 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                         .map((w) => `${formatTime12h(w.start_time)}–${formatTime12h(w.end_time)}`)
                         .join(', ');
                     })()}
+                  </div>
+                )}
+                {isInstructorOutsideForte && selectedInstructor && (
+                  <div
+                    role="note"
+                    className="mt-2 rounded-md border border-amber-200 bg-amber-50/90 px-2.5 py-2 flex items-start gap-2 text-[11px] text-amber-900"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span className="leading-snug">
+                      <strong className="font-semibold">Outside instructor forte:</strong>{' '}
+                      {selectedInstructor.name} does not list {activeSubjectCodes.join(' / ')} in
+                      their subject forte. This is a non-blocking warning — you may still keep and
+                      save this assignment.
+                    </span>
                   </div>
                 )}
               </div>
@@ -529,17 +574,18 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
 
               <div>
                 <label htmlFor="m-size" className="block font-medium text-slate-700 mb-1">
-                  Enrollee Size{' '}
+                  Enrollee Size (optional){' '}
                   {selectedRoom ? `(Room Cap: ${selectedRoom.student_capacity})` : ''}
                 </label>
                 <input
                   id="m-size"
                   type="number"
                   min={1}
-                  max={250}
+                  max={500}
+                  placeholder="Optional"
                   disabled={isLockedExisting}
                   value={enrolleeSize}
-                  onChange={(e) => setEnrolleeSize(Number(e.target.value) || 1)}
+                  onChange={(e) => setEnrolleeSize(e.target.value)}
                   className="w-full px-3 py-2 font-mono tabular-nums bg-white border border-slate-300 rounded-md disabled:opacity-50"
                 />
               </div>
@@ -678,7 +724,10 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                 {mergeCandidates.map((cand) => (
                   <option key={cand.block_id} value={cand.block_id}>
                     {cand.subject_codes.join('/')} · {cand.section_codes.join(', ')} (
-                    {cand.combined_enrollee_size} enrollees · {cand.day_pattern} {cand.start_time})
+                    {cand.combined_enrollee_size != null
+                      ? `${cand.combined_enrollee_size} enrollees · `
+                      : ''}
+                    {cand.day_pattern} {cand.start_time})
                   </option>
                 ))}
               </select>
@@ -721,12 +770,14 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
             {partnerBlock && selectedRoom && (
               <div
                 className={`p-3 rounded-md border font-mono tabular-nums ${
-                  mergedEnrolleeTotal > selectedRoom.student_capacity
+                  mergedEnrolleeTotal != null && mergedEnrolleeTotal > selectedRoom.student_capacity
                     ? 'bg-rose-50 border-rose-200 text-rose-800'
                     : 'bg-violet-50 border-violet-200 text-violet-900'
                 }`}
               >
-                Combined Enrollees: {mergedEnrolleeTotal} / {selectedRoom.student_capacity} ({selectedRoom.room_code})
+                {mergedEnrolleeTotal != null
+                  ? `Combined Enrollees: ${mergedEnrolleeTotal} / ${selectedRoom.student_capacity} (${selectedRoom.room_code})`
+                  : `Enrollees not specified · Room Cap: ${selectedRoom.student_capacity} (${selectedRoom.room_code})`}
               </div>
             )}
 
