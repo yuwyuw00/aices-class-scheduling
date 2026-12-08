@@ -5,9 +5,14 @@ import {
   GitMerge,
   Lock,
   Plus,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  Save,
   Search,
   ShieldAlert,
   Sparkles,
+  Undo2,
   Wrench,
 } from 'lucide-react';
 import type {
@@ -35,6 +40,18 @@ interface ScheduleWorkspaceProps {
   onOpenCreateBlock: (prefill?: { room_code?: string; day_pattern?: DayPattern; start_slot?: number }) => void;
   onOpenConflictModal: () => void;
   onSimulateConflict: () => Promise<void>;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  hasUnsavedChanges: boolean;
+  pendingChangeCount: number;
+  isValidating: boolean;
+  isSaving: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onDiscard: () => void;
+  onRequestSave: () => void;
 }
 
 const SLOT_ROW_HEIGHT = 34; // px per 30-min slot (28 slots = 952px vertical canvas)
@@ -53,6 +70,18 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
   onOpenCreateBlock,
   onOpenConflictModal,
   onSimulateConflict,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  hasUnsavedChanges,
+  pendingChangeCount,
+  isValidating,
+  isSaving,
+  onUndo,
+  onRedo,
+  onDiscard,
+  onRequestSave,
 }) => {
   const [programFilter, setProgramFilter] = useState<'ALL' | 'BSCS' | 'BSIT'>('ALL');
   const [yearFilter, setYearFilter] = useState<string>('ALL');
@@ -190,6 +219,123 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Sticky Save & History Bar */}
+      <div className="sticky top-14 z-20 -mx-1 px-1 py-1 bg-[#F7F8FA]/95 backdrop-blur-xs">
+        <div
+          className={`rounded-lg border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+            hasUnsavedChanges
+              ? 'bg-amber-50/95 border-amber-300 shadow-xs'
+              : 'bg-white border-slate-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-md border border-slate-300 bg-white overflow-hidden">
+              <button
+                type="button"
+                disabled={!canUndo || isSaving}
+                onClick={onUndo}
+                title="Undo (Ctrl+Z)"
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 border-r border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>Undo</span>
+                {undoCount > 0 && (
+                  <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                    ({undoCount})
+                  </span>
+                )}
+                <kbd className="hidden md:inline font-mono text-[10px] text-slate-400 bg-slate-100 border border-slate-200 rounded px-1 py-0.2">
+                  Ctrl+Z
+                </kbd>
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo || isSaving}
+                onClick={onRedo}
+                title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+                <span>Redo</span>
+                {redoCount > 0 && (
+                  <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                    ({redoCount})
+                  </span>
+                )}
+                <kbd className="hidden md:inline font-mono text-[10px] text-slate-400 bg-slate-100 border border-slate-200 rounded px-1 py-0.2">
+                  Ctrl+Y
+                </kbd>
+              </button>
+            </div>
+
+            <span className="h-5 w-px bg-slate-200 hidden sm:inline-block" aria-hidden="true" />
+
+            {hasUnsavedChanges ? (
+              <div className="inline-flex items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Unsaved Changes</span>
+                </span>
+                <span className="font-mono text-[11px] font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-1.5 py-0.5 rounded tabular-nums">
+                  {pendingChangeCount} pending
+                </span>
+                {isValidating && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-amber-700">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <span>Validating…</span>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-2 text-xs text-slate-600">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="font-medium text-slate-800">All changes saved</span>
+                <span className="hidden sm:inline text-slate-400">·</span>
+                <span className="hidden sm:inline text-[11px] text-slate-500">
+                  Edits remain local until confirmed
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {hasUnsavedChanges && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={onDiscard}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Discard</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!hasUnsavedChanges || isSaving}
+              onClick={onRequestSave}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                hasUnsavedChanges
+                  ? 'bg-teal-700 hover:bg-teal-800 text-white cursor-pointer disabled:opacity-60'
+                  : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+              }`}
+            >
+              {isSaving ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Saving…</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save Schedule</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Status Banner: Conflict Alert or Nominal Bar */}
       {hardConflicts.length > 0 ? (
         <div className="bg-rose-50 border border-rose-300 rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">

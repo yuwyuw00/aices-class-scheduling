@@ -18,6 +18,8 @@ import type {
   ScheduleFilters,
   ScheduleListResponse,
   ScheduleMutationResponse,
+  ScheduleSaveResponse,
+  ScheduleValidateResponse,
   SectionOffering,
   Semester,
   Subject,
@@ -418,11 +420,36 @@ export const aicesApi = {
     );
   },
 
-  autoResolveConflicts(semesterId: string): Promise<GenerateScheduleResponse> {
+  saveSchedule(semesterId: string, blocks: ScheduleBlock[]): Promise<ScheduleSaveResponse> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(semesterId)}/save`,
+      { method: 'PUT', body: JSON.stringify({ blocks }) },
+      () => fallbackStore.saveSchedule(semesterId, blocks)
+    );
+  },
+
+  validateSchedule(
+    semesterId: string,
+    blocks?: ScheduleBlock[]
+  ): Promise<ScheduleValidateResponse> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(semesterId)}/validate`,
+      { method: 'POST', body: JSON.stringify(blocks ? { blocks } : {}) },
+      () => fallbackStore.validateSchedule(semesterId, blocks)
+    );
+  },
+
+  autoResolveConflicts(
+    semesterId: string,
+    blocks?: ScheduleBlock[]
+  ): Promise<GenerateScheduleResponse> {
     return requestJson(
       `/api/schedules/${encodeURIComponent(semesterId)}/auto-resolve`,
-      { method: 'POST', body: JSON.stringify({ max_time_seconds: 15.0 }) },
-      () => fallbackStore.autoResolve(semesterId)
+      {
+        method: 'POST',
+        body: JSON.stringify({ max_time_seconds: 15.0, ...(blocks ? { blocks } : {}) }),
+      },
+      () => fallbackStore.autoResolve(semesterId, blocks)
     );
   },
 

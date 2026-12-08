@@ -41,6 +41,10 @@ from .models import (
     ScheduleBlockResponse,
     ScheduleListResponse,
     ScheduleMutationResponse,
+    ScheduleSaveRequest,
+    ScheduleSaveResponse,
+    ScheduleValidateRequest,
+    ScheduleValidateResponse,
     SectionOfferingCreate,
     SectionOfferingResponse,
     SectionOfferingUpdate,
@@ -947,15 +951,145 @@ async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
     )
 
 
+def _normalize_draft_blocks(
+    semester_id: str,
+    raw_blocks: list[ScheduleBlockResponse | ScheduleBlockCreate],
+) -> list[dict[str, Any]]:
+    """
+    Validate and normalize an incoming list of draft schedule blocks into canonical
+    `ScheduleBlockBase` dictionaries bound to `semester_id`.
+    """
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for raw in raw_blocks:
+        data = raw.model_dump()
+        data.pop("id", None)
+        block_id = data.get("block_id")
+        if not block_id or block_id in seen_ids:
+            block_id = f"BLK-{semester_id}-MAN-{uuid.uuid4().hex[:8].upper()}"
+        seen_ids.add(block_id)
+        data["block_id"] = block_id
+        data["semester_id"] = semester_id
+        validated = ScheduleBlockBase(**data).model_dump()
+        normalized.append(validated)
+
+    return normalized
+
+
+@app.put("/api/schedules/{semester_id}/save", response_model=ScheduleSaveResponse)
+async def save_schedule_draft(semester_id: str, payload: ScheduleSaveRequest):
+    """
+    Atomically commit a full draft schedule for `semester_id` to MongoDB, validate
+    all constraints, update semester metadata (`updated_at` and `conflict_count`),
+    and return the committed blocks and conflicts.
+    """
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    normalized_blocks = _normalize_draft_blocks(semester_id, payload.blocks)
+    instructors, rooms, subjects = await _load_master_data()
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    tag_extra_load_blocks(normalized_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(normalized_blocks, instructors, rooms, subjects)
+    instructor_loads = compute_instructor_loads(normalized_blocks, subjects_by_code, ins_by_id)
+    hard_conflict_count = sum(1 for c in conflicts if c.severity in ("CRITICAL", "HIGH"))
+
+    docs_to_insert = [dict(b) for b in normalized_blocks]
+    now = utc_now()
+
+    async def _write_ops(session=None):
+        await db["schedule_blocks"].delete_many({"semester_id": semester_id}, session=session)
+        if docs_to_insert:
+            await db["schedule_blocks"].insert_many(docs_to_insert, session=session)
+        await db["semesters"].update_one(
+            {"semester_id": semester_id},
+            {"$set": {"updated_at": now, "conflict_count": hard_conflict_count}},
+            session=session,
+        )
+
+    # Use a multi-document transaction on replica sets (MongoDB Atlas), with graceful fallback
+    # for standalone local dev instances that do not support transactions.
+    client = db.client
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                await _write_ops(session=session)
+    except Exception:
+        await _write_ops(session=None)
+
+    saved_docs = (
+        await db["schedule_blocks"]
+        .find({"semester_id": semester_id})
+        .sort([("day_pattern", 1), ("start_slot", 1), ("room_code", 1)])
+        .to_list(length=None)
+    )
+    return ScheduleSaveResponse(
+        semester_id=semester_id,
+        saved_count=len(saved_docs),
+        conflicts=conflicts,
+        blocks=[serialize_doc(b) for b in saved_docs],
+        instructor_loads=instructor_loads,
+    )
+
+
+@app.post("/api/schedules/{semester_id}/validate", response_model=ScheduleValidateResponse)
+async def validate_schedule_draft(
+    semester_id: str,
+    payload: ScheduleValidateRequest = ScheduleValidateRequest(),
+):
+    """
+    Run deterministic conflict validation & instructor load computation on either
+    the submitted in-memory draft `blocks` or the persisted semester blocks without
+    writing anything to MongoDB.
+    """
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    if payload.blocks is not None:
+        target_blocks = _normalize_draft_blocks(semester_id, payload.blocks)
+    else:
+        raw_docs = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+        target_blocks = [serialize_doc(b) for b in raw_docs]
+
+    instructors, rooms, subjects = await _load_master_data()
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    tag_extra_load_blocks(target_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(target_blocks, instructors, rooms, subjects)
+    instructor_loads = compute_instructor_loads(target_blocks, subjects_by_code, ins_by_id)
+    target_blocks.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
+
+    return ScheduleValidateResponse(
+        semester_id=semester_id,
+        blocks=target_blocks,
+        conflicts=conflicts,
+        has_conflicts=any(c.severity in ("CRITICAL", "HIGH") for c in conflicts),
+        instructor_loads=instructor_loads,
+    )
+
+
 @app.post("/api/schedules/{semester_id}/auto-resolve", response_model=GenerateScheduleResponse)
 async def auto_resolve_conflicts(
     semester_id: str,
     payload: AutoResolveRequest = AutoResolveRequest(),
 ):
+    """
+    Run minimal-perturbation CP-SAT conflict auto-resolution in memory on either the
+    submitted draft `blocks` or existing semester blocks WITHOUT persisting to MongoDB.
+    The frontend receives the resolved blocks and `resolution_log` to review, Undo, or Save.
+    """
     await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
 
-    existing_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    if payload.blocks is not None:
+        existing_blocks = _normalize_draft_blocks(semester_id, payload.blocks)
+    else:
+        existing_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+
     if not existing_blocks:
         raise HTTPException(
             status_code=400,
@@ -978,29 +1112,12 @@ async def auto_resolve_conflicts(
     except SolverInfeasibleError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
-    # Persist resolved unlocked blocks while leaving locked blocks untouched
-    for blk in result["blocks"]:
-        if not blk.get("is_locked"):
-            await db["schedule_blocks"].replace_one(
-                {"semester_id": semester_id, "block_id": blk["block_id"]},
-                dict(blk),
-                upsert=True,
-            )
-        else:
-            await db["schedule_blocks"].update_one(
-                {"semester_id": semester_id, "block_id": blk["block_id"]},
-                {"$set": {"is_extra_load": bool(blk.get("is_extra_load", False))}},
-            )
+    resolved_blocks = [serialize_doc(dict(b)) for b in result["blocks"]]
+    resolved_blocks.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
 
-    await db["semesters"].update_one(
-        {"semester_id": semester_id}, {"$set": {"updated_at": utc_now()}}
-    )
-
-    saved_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
-    saved_blocks.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
     return GenerateScheduleResponse(
         semester_id=semester_id,
-        blocks=[serialize_doc(b) for b in saved_blocks],
+        blocks=resolved_blocks,
         conflicts=result["conflicts"],
         metrics=result["metrics"],
         resolution_log=result["resolution_log"],

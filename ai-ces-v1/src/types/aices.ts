@@ -58,6 +58,7 @@ export interface Semester {
   academic_year: string;
   semester: SemesterTerm;
   status: SemesterStatus;
+  conflict_count?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -151,6 +152,32 @@ export interface CsvImportResponse {
   inserted: number;
   updated: number;
   errors: Array<{ row: number; error: string }>;
+}
+
+export interface ScheduleValidateResponse {
+  semester_id: string;
+  blocks: ScheduleBlock[];
+  conflicts: ConflictItem[];
+  has_conflicts: boolean;
+  instructor_loads: Record<string, InstructorLoadSummary>;
+}
+
+export interface ScheduleSaveResponse {
+  semester_id: string;
+  saved_count: number;
+  conflicts: ConflictItem[];
+  blocks: ScheduleBlock[];
+  instructor_loads: Record<string, InstructorLoadSummary>;
+}
+
+export interface DraftChangeSummary {
+  added: number;
+  edited: number;
+  deleted: number;
+  lockChanged: number;
+  merged: number;
+  autoResolved: number;
+  totalChanges: number;
 }
 
 export interface ScheduleFilters {

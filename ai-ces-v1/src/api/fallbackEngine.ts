@@ -19,6 +19,8 @@ import type {
   ScheduleFilters,
   ScheduleListResponse,
   ScheduleMutationResponse,
+  ScheduleSaveResponse,
+  ScheduleValidateResponse,
   SectionOffering,
   Semester,
   Subject,
@@ -1033,11 +1035,96 @@ class FallbackStore {
     };
   }
 
-  autoResolve(semesterId: string): GenerateScheduleResponse {
+  validateSchedule(semesterId: string, draftBlocks?: ScheduleBlock[]): ScheduleValidateResponse {
+    const working: ScheduleBlock[] = (
+      draftBlocks ?? this.blocks.filter((b) => b.semester_id === semesterId)
+    ).map((b) => ({
+      ...b,
+      semester_id: semesterId,
+      offering_ids: [...b.offering_ids],
+      subject_codes: [...b.subject_codes],
+      section_codes: [...b.section_codes],
+      start_time: slotToTimeStr(b.start_slot),
+      end_time: slotToTimeStr(b.end_slot),
+    }));
+
+    tagExtraLoad(working, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(working, this.instructors, this.rooms, this.subjects);
+    const instructor_loads = computeLoads(working, this.subjects, this.instructors);
+    working.sort(
+      (a, b) =>
+        a.day_pattern.localeCompare(b.day_pattern) ||
+        a.start_slot - b.start_slot ||
+        a.room_code.localeCompare(b.room_code)
+    );
+
+    return {
+      semester_id: semesterId,
+      blocks: working,
+      conflicts,
+      has_conflicts: conflicts.some((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH'),
+      instructor_loads,
+    };
+  }
+
+  saveSchedule(semesterId: string, draftBlocks: ScheduleBlock[]): ScheduleSaveResponse {
+    const committed: ScheduleBlock[] = draftBlocks.map((b) => ({
+      ...b,
+      semester_id: semesterId,
+      offering_ids: [...b.offering_ids],
+      subject_codes: [...b.subject_codes],
+      section_codes: [...b.section_codes],
+      start_time: slotToTimeStr(b.start_slot),
+      end_time: slotToTimeStr(b.end_slot),
+    }));
+
+    tagExtraLoad(committed, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(committed, this.instructors, this.rooms, this.subjects);
+    const instructor_loads = computeLoads(committed, this.subjects, this.instructors);
+    const hardCount = conflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH').length;
+
+    committed.sort(
+      (a, b) =>
+        a.day_pattern.localeCompare(b.day_pattern) ||
+        a.start_slot - b.start_slot ||
+        a.room_code.localeCompare(b.room_code)
+    );
+
+    this.blocks = [...this.blocks.filter((b) => b.semester_id !== semesterId), ...committed];
+
+    const sem = this.semesters.find((s) => s.semester_id === semesterId);
+    if (sem) {
+      sem.updated_at = new Date().toISOString();
+      sem.conflict_count = hardCount;
+    }
+
+    return {
+      semester_id: semesterId,
+      saved_count: committed.length,
+      conflicts,
+      blocks: committed.map((b) => ({
+        ...b,
+        offering_ids: [...b.offering_ids],
+        subject_codes: [...b.subject_codes],
+        section_codes: [...b.section_codes],
+      })),
+      instructor_loads,
+    };
+  }
+
+  autoResolve(semesterId: string, draftBlocks?: ScheduleBlock[]): GenerateScheduleResponse {
     const t0 = performance.now();
     const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s]));
     const insMap = new Map(this.instructors.map((i) => [i.instructor_id, i]));
-    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId).map((b) => ({ ...b }));
+    const semBlocks = (
+      draftBlocks ?? this.blocks.filter((b) => b.semester_id === semesterId)
+    ).map((b) => ({
+      ...b,
+      offering_ids: [...b.offering_ids],
+      subject_codes: [...b.subject_codes],
+      section_codes: [...b.section_codes],
+    }));
+
     const preConflicts = validateScheduleLocal(semBlocks, this.instructors, this.rooms, this.subjects);
     const hardConflicts = preConflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH');
 
@@ -1117,7 +1204,12 @@ class FallbackStore {
     }
 
     tagExtraLoad(fixed, this.subjects, this.instructors);
-    this.blocks = [...this.blocks.filter((b) => b.semester_id !== semesterId), ...fixed];
+    fixed.sort(
+      (a, b) =>
+        a.day_pattern.localeCompare(b.day_pattern) ||
+        a.start_slot - b.start_slot ||
+        a.room_code.localeCompare(b.room_code)
+    );
     const conflicts = validateScheduleLocal(fixed, this.instructors, this.rooms, this.subjects);
     const hardRem = conflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH').length;
     const elapsed = Number((performance.now() - t0).toFixed(1));

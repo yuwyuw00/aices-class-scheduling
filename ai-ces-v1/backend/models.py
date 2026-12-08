@@ -351,6 +351,7 @@ class SemesterResponse(SemesterCreate):
     model_config = ConfigDict(extra="ignore")
 
     id: Optional[str] = None
+    conflict_count: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -550,6 +551,35 @@ class AutoResolveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_time_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+    blocks: Optional[list[ScheduleBlockResponse | ScheduleBlockCreate]] = None
+
+
+class ScheduleValidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    blocks: Optional[list[ScheduleBlockResponse | ScheduleBlockCreate]] = None
+
+
+class ScheduleValidateResponse(BaseModel):
+    semester_id: str
+    blocks: list[ScheduleBlockResponse]
+    conflicts: list[ConflictItem]
+    has_conflicts: bool
+    instructor_loads: dict[str, dict[str, int | bool]]
+
+
+class ScheduleSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    blocks: list[ScheduleBlockResponse | ScheduleBlockCreate]
+
+
+class ScheduleSaveResponse(BaseModel):
+    semester_id: str
+    saved_count: int
+    conflicts: list[ConflictItem]
+    blocks: list[ScheduleBlockResponse]
+    instructor_loads: dict[str, dict[str, int | bool]]
 
 
 class SolverMetrics(BaseModel):
@@ -576,3 +606,4 @@ class ScheduleListResponse(BaseModel):
     blocks: list[ScheduleBlockResponse]
     conflicts: list[ConflictItem]
     instructor_loads: dict[str, dict[str, int | bool]]
+
