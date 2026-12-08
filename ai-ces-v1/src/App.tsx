@@ -9,13 +9,16 @@ import {
   Archive,
   CalendarRange,
   CheckCircle2,
+  ChevronDown,
   Database,
   Download,
+  FileSpreadsheet,
   LayoutDashboard,
   Menu,
   Play,
   RefreshCw,
   Save,
+  Table2,
   X,
 } from 'lucide-react';
 import {
@@ -39,6 +42,7 @@ import type {
   CsvImportResponse,
   DayPattern,
   DraftChangeSummary,
+  ExportView,
   Instructor,
   InstructorLoadSummary,
   MergeReason,
@@ -1049,11 +1053,37 @@ export default function App() {
     [activeSemesterId, refreshMetadataAndRevalidate, showToast]
   );
 
+  const [headerExportOpen, setHeaderExportOpen] = useState(false);
+  const headerExportRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!headerExportOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (headerExportRef.current && !headerExportRef.current.contains(e.target as Node)) {
+        setHeaderExportOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHeaderExportOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [headerExportOpen]);
+
   const handleExportCsv = useCallback(
-    async (semesterId: string) => {
+    async (semesterId: string, view: ExportView = 'class_list', dayPattern = 'ALL') => {
       try {
-        await aicesApi.exportScheduleCsv(semesterId);
-        showToast('success', `Exported ${semesterId} schedule as .CSV.`);
+        if (view === 'matrix') {
+          await aicesApi.exportScheduleMatrix(semesterId, dayPattern);
+          showToast('success', `Exported ${semesterId} Schedule Matrix as .XLSX.`);
+        } else {
+          await aicesApi.exportScheduleCsv(semesterId, 'class_list', 'ALL');
+          showToast('success', `Exported ${semesterId} Class List as .CSV.`);
+        }
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'Export failed.');
       }
@@ -1360,7 +1390,7 @@ export default function App() {
                 AI-CES <span className="text-teal-700 font-semibold">v1</span>
               </div>
               <div className="text-[11px] text-slate-500 leading-none mt-1 truncate">
-                CCS Schedule Assistant
+                CCS Schedule Engine
               </div>
             </div>
           </button>
@@ -1497,14 +1527,65 @@ export default function App() {
             )}
 
             {activeView === 'library' ? (
-              <button
-                type="button"
-                onClick={() => void handleExportCsv(activeSemesterId)}
-                className="h-9 px-3.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 shrink-0" />
-                Export .CSV
-              </button>
+              <div className="relative" ref={headerExportRef}>
+                <button
+                  type="button"
+                  disabled={!activeSemesterId}
+                  onClick={() => setHeaderExportOpen((prev) => !prev)}
+                  aria-haspopup="menu"
+                  aria-expanded={headerExportOpen}
+                  className="h-9 px-3.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span>Export</span>
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-85" />
+                </button>
+                {headerExportOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-lg shadow-lg py-1.5 z-40"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderExportOpen(false);
+                        void handleExportCsv(activeSemesterId, 'class_list', 'ALL');
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900">
+                          Export Class List (.CSV)
+                        </div>
+                        <div className="text-[11px] text-slate-500 leading-snug">
+                          Columban College class list
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderExportOpen(false);
+                        void handleExportCsv(activeSemesterId, 'matrix', 'ALL');
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-start gap-2.5 cursor-pointer"
+                    >
+                      <Table2 className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900">
+                          Export Schedule Matrix (.XLSX)
+                        </div>
+                        <div className="text-[11px] text-slate-500 leading-snug">
+                          Formatted multi-sheet Excel grid
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : (
               <button
                 type="button"
@@ -1627,6 +1708,9 @@ export default function App() {
                     afterSaveActionRef.current = null;
                     setSaveModalOpen(true);
                   }}
+                  onExportCsv={(view, dayPattern) =>
+                    handleExportCsv(activeSemesterId, view, dayPattern)
+                  }
                 />
               )}
 

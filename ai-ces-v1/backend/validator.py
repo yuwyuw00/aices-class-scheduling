@@ -25,6 +25,7 @@ from .models import (
     MAX_SLOT,
     MIN_SLOT,
     get_duration_slots,
+    overlaps_lunch,
     slot_to_time_str,
     time_str_to_slot,
 )
@@ -250,6 +251,18 @@ def validate_schedule(
                         f"{subj_label} has invalid slot range [{start_slot}, {end_slot}). "
                         "Classes must fall within 07:00 AM–09:00 PM (slots 0–28)."
                     ),
+                )
+            )
+
+        # Fixed Lunch Break Rule (12:00 PM - 01:00 PM, slots 10..12)
+        if dur > 0 and overlaps_lunch(start_slot, end_slot):
+            conflicts.append(
+                ConflictItem(
+                    conflict_id=f"CONF-LUNCH-{b_id}",
+                    type="LUNCH_BREAK_VIOLATION",
+                    severity="CRITICAL",
+                    affected_block_ids=[b_id],
+                    message="Schedule overlaps the fixed 12:00 PM – 01:00 PM lunch break.",
                 )
             )
 

@@ -1,6 +1,18 @@
 export type EmploymentType = 'Full-Time' | 'Part-Time';
 export type DayPattern = 'MTH' | 'TF' | 'W' | 'S';
 export type ProgramType = 'BSCS' | 'BSIT' | 'BOTH' | 'GED';
+export type SubjectArea =
+  | 'College of Arts, Sciences, and Education'
+  | 'College of Computer Studies'
+  | 'Physical Education'
+  | 'CMT/NSTP';
+export const SUBJECT_AREAS: readonly SubjectArea[] = [
+  'College of Arts, Sciences, and Education',
+  'College of Computer Studies',
+  'Physical Education',
+  'CMT/NSTP',
+] as const;
+export type ExportView = 'class_list' | 'matrix';
 export type OfferingProgram = 'BSCS' | 'BSIT';
 export type RoomType = 'Lecture' | 'Laboratory' | 'Gymnasium' | 'Special';
 export type SemesterTerm = '1st Sem' | '2nd Sem' | 'Summer';
@@ -8,6 +20,43 @@ export type SemesterStatus = 'Draft' | 'Active' | 'Finalized' | 'Archived';
 export type MergeReason = 'PATHFIT_SHARED' | 'LOW_ENROLLMENT_MERGE';
 export type BlockSource = 'AI_GENERATED' | 'LOCKED' | 'MANUAL_OVERRIDE' | 'AI_OPTIMIZED';
 export type ConflictSeverity = 'CRITICAL' | 'HIGH' | 'WARNING';
+
+export function inferSubjectArea(subjectCode: string, description = ''): SubjectArea {
+  const code = (subjectCode || '').trim().toUpperCase();
+  const desc = (description || '').trim().toUpperCase();
+
+  if (code.startsWith('PAF') || desc.includes('PATHFIT') || desc.includes('PHYSICAL EDUCATION')) {
+    return 'Physical Education';
+  }
+  if (
+    code.startsWith('NST') ||
+    desc.includes('NSTP') ||
+    desc.includes('NATIONAL SERVICE TRAINING')
+  ) {
+    return 'CMT/NSTP';
+  }
+  if (code.startsWith('CSM') || code.startsWith('CSP') || code.startsWith('ICT')) {
+    return 'College of Computer Studies';
+  }
+  if (
+    code.startsWith('GED') ||
+    code.startsWith('GEE') ||
+    code.startsWith('REL') ||
+    code.startsWith('FIL') ||
+    code.startsWith('MTH') ||
+    code.startsWith('PHY')
+  ) {
+    return 'College of Arts, Sciences, and Education';
+  }
+  if (
+    ['PROGRAMMING', 'COMPUTER', 'NETWORK', 'SOFTWARE', 'DATABASE', 'CAPSTONE'].some((k) =>
+      desc.includes(k)
+    )
+  ) {
+    return 'College of Computer Studies';
+  }
+  return 'College of Arts, Sciences, and Education';
+}
 
 export interface TimeWindow {
   day_pattern: DayPattern;
@@ -35,7 +84,7 @@ export interface Subject {
   id?: string;
   subject_code: string;
   subject_name: string;
-  program: ProgramType;
+  subject_area: SubjectArea;
   lec_units: number;
   lab_units: number;
   total_units: number;

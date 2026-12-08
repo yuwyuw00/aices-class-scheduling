@@ -13,10 +13,12 @@ import {
   ALL_END_SLOTS,
   ALL_START_SLOTS,
   DAY_PATTERNS,
+  LUNCH_END_SLOT,
   MAX_SLOT,
   formatTime12h,
   getDurationSlots,
   getValidStartSlots,
+  overlapsLunch,
   slotToTimeStr,
 } from '../utils/slots';
 
@@ -170,6 +172,8 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
     const forteSet = new Set((selectedInstructor.subject_forte || []).map((c) => c.toUpperCase()));
     return !activeSubjectCodes.some((c) => forteSet.has(c));
   }, [selectedInstructor, activeSubjectCodes]);
+
+  const hasLunchOverlap = endSlot > startSlot && overlapsLunch(startSlot, endSlot);
 
   const mergeCandidates = useMemo(() => {
     if (!initialBlock) return [];
@@ -606,11 +610,16 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                   }}
                   className="w-full px-3 py-2 font-mono bg-white border border-slate-300 rounded-md disabled:opacity-50"
                 >
-                  {selectableStartSlots.map((s) => (
-                    <option key={s} value={s}>
-                      {slotToTimeStr(s)}
-                    </option>
-                  ))}
+                  {selectableStartSlots.map((s) => {
+                    const dur = expectedDurationSlots ?? Math.max(1, endSlot - startSlot);
+                    const hitsLunch = overlapsLunch(s, Math.min(MAX_SLOT, s + dur));
+                    return (
+                      <option key={s} value={s}>
+                        {slotToTimeStr(s)}
+                        {hitsLunch ? ' (Overlaps Lunch)' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -633,6 +642,37 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                 </select>
               </div>
             </div>
+
+            {hasLunchOverlap && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 flex items-start justify-between gap-3 text-[11px] text-rose-900"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span className="leading-snug">
+                    <strong className="font-semibold">Lunch Break Violation (CRITICAL):</strong>{' '}
+                    {slotToTimeStr(startSlot)} – {slotToTimeStr(endSlot)} overlaps the fixed
+                    12:00 PM – 01:00 PM lunch break. Saving this override will trigger a conflict
+                    alert that AI Auto-Resolve can fix.
+                  </span>
+                </div>
+                {!isLockedExisting && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dur = expectedDurationSlots ?? Math.max(1, endSlot - startSlot);
+                      const nextStart = Math.min(LUNCH_END_SLOT, MAX_SLOT - dur);
+                      setStartSlot(nextStart);
+                      setEndSlot(Math.min(MAX_SLOT, nextStart + dur));
+                    }}
+                    className="px-2.5 py-1 rounded bg-white hover:bg-rose-100 border border-rose-300 text-rose-800 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Move to 01:00 PM
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Hard-Lock Toggle */}
             <div className="pt-2 flex items-center justify-between p-3 rounded-md bg-slate-50 border border-slate-200">

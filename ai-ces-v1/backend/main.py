@@ -16,7 +16,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
@@ -26,6 +26,10 @@ from pymongo.errors import DuplicateKeyError
 
 from .database import db_manager, serialize_doc
 from .models import (
+    MAX_SLOT,
+    MIN_SLOT,
+    SUBJECT_AREAS,
+    VALID_DAY_PATTERNS,
     AutoResolveRequest,
     DayPattern,
     GenerateScheduleRequest,
@@ -60,9 +64,12 @@ from .models import (
     TrashRestoreResponse,
     TrashedScheduleSummary,
     get_duration_slots,
+    infer_subject_area,
+    slot_to_compact_time_str,
     slot_to_time_str,
     utc_now,
 )
+from .excel_export import build_schedule_matrix_xlsx
 from .seed import DEFAULT_SEMESTER_ID, seed_database
 from .solver import SolverInfeasibleError, auto_resolve_schedule, generate_schedule
 from .validator import compute_instructor_loads, tag_extra_load_blocks, validate_schedule
@@ -70,7 +77,8 @@ from .validator import compute_instructor_loads, tag_extra_load_blocks, validate
 load_dotenv()
 
 MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB limit
-SOLVER_NUM_WORKERS = int(os.getenv("SOLVER_NUM_WORKERS", "4"))
+SOLVER_MAX_TIME_SECONDS = float(os.getenv("SOLVER_MAX_TIME_SECONDS", "30.0"))
+SOLVER_NUM_WORKERS = int(os.getenv("SOLVER_NUM_WORKERS", str(min(8, os.cpu_count() or 4))))
 AUTO_SEED_ON_STARTUP = os.getenv("AUTO_SEED_ON_STARTUP", "true").lower() == "true"
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -125,11 +133,23 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_subject_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """Ensure legacy subject documents without `subject_area` get inferred cleanly."""
+    out = dict(doc)
+    if out.get("subject_area") not in SUBJECT_AREAS:
+        out["subject_area"] = infer_subject_area(
+            str(out.get("subject_code", "")),
+            str(out.get("subject_name", "")),
+        )
+    return out
+
+
 async def _load_master_data() -> tuple[list[dict], list[dict], list[dict]]:
     db = db_manager.get_db()
     instructors = await db["instructors"].find({}).to_list(length=None)
     rooms = await db["rooms"].find({}).to_list(length=None)
-    subjects = await db["subjects"].find({}).to_list(length=None)
+    raw_subjects = await db["subjects"].find({}).to_list(length=None)
+    subjects = [_normalize_subject_doc(s) for s in raw_subjects]
     return instructors, rooms, subjects
 
 
@@ -294,13 +314,14 @@ async def delete_room(room_code: str):
 
 
 @app.get("/api/subjects", response_model=list[SubjectResponse])
-async def list_subjects(program: Optional[str] = Query(default=None)):
+async def list_subjects(subject_area: Optional[str] = Query(default=None)):
     db = db_manager.get_db()
-    filt: dict[str, Any] = {}
-    if program:
-        filt["program"] = program.strip().upper()
-    docs = await db["subjects"].find(filt).sort("subject_code", 1).to_list(length=None)
-    return [serialize_doc(d) for d in docs]
+    docs = await db["subjects"].find({}).sort("subject_code", 1).to_list(length=None)
+    normalized = [serialize_doc(_normalize_subject_doc(d)) for d in docs]
+    if subject_area:
+        target = subject_area.strip().lower()
+        normalized = [d for d in normalized if str(d.get("subject_area", "")).lower() == target]
+    return normalized
 
 
 @app.post("/api/subjects", response_model=SubjectResponse, status_code=status.HTTP_201_CREATED)
@@ -326,8 +347,9 @@ async def update_subject(subject_code: str, payload: SubjectUpdate):
     if not existing:
         raise HTTPException(status_code=404, detail=f"Subject '{code}' not found.")
 
-    merged = serialize_doc(existing)
+    merged = serialize_doc(_normalize_subject_doc(existing))
     merged.pop("id", None)
+    merged.pop("program", None)
     merged.update(payload.model_dump(exclude_unset=True))
     validated = SubjectCreate(**merged).model_dump()
     await db["subjects"].replace_one({"subject_code": code}, validated)
@@ -741,7 +763,6 @@ _YEAR_LEVEL_MAP: dict[str, int] = {
 }
 
 _SECTION_CODE_RE = re.compile(r"^(BSCS|BSIT)\s+(\d+)-([A-Z])$", re.IGNORECASE)
-_GED_PREFIXES = ("GED", "GEE", "REL", "FIL", "NST", "PAF")
 
 
 def _normalize_csv_header(name: str) -> str:
@@ -870,21 +891,16 @@ async def import_offerings_csv(
             weekly_hours = 5 if lab_units > 0 else (2 if total_units == 2 else 3)
 
             prev_subj = existing_subjects.get(subj)
-            if prev_subj:
-                prev_prog = prev_subj.get("program", prog)
-                if prev_prog in ("BSCS", "BSIT") and prev_prog != prog:
-                    subj_program = "BOTH"
-                else:
-                    subj_program = prev_prog
-                mergeable_eq = list(prev_subj.get("mergeable_equivalents") or [])
+            if prev_subj and prev_subj.get("subject_area") in SUBJECT_AREAS:
+                subj_area = prev_subj["subject_area"]
             else:
-                subj_program = "GED" if subj.startswith(_GED_PREFIXES) else prog
-                mergeable_eq = []
+                subj_area = infer_subject_area(subj, description)
+            mergeable_eq = list(prev_subj.get("mergeable_equivalents") or []) if prev_subj else []
 
             subj_model = SubjectCreate(
                 subject_code=subj,
                 subject_name=description,
-                program=subj_program,  # type: ignore[arg-type]
+                subject_area=subj_area,  # type: ignore[arg-type]
                 lec_units=lec_units,
                 lab_units=lab_units,
                 total_units=total_units,
@@ -1022,6 +1038,12 @@ async def run_schedule_generator(
     existing_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
     instructors, rooms, subjects = await _load_master_data()
 
+    max_time = (
+        payload.max_time_seconds
+        if payload.max_time_seconds is not None
+        else SOLVER_MAX_TIME_SECONDS
+    )
+
     try:
         result = await asyncio.to_thread(
             generate_schedule,
@@ -1033,7 +1055,7 @@ async def run_schedule_generator(
             subjects,
             payload.enable_auto_merge,
             payload.low_enrollment_threshold,
-            payload.max_time_seconds,
+            max_time,
             SOLVER_NUM_WORKERS,
         )
     except SolverInfeasibleError as exc:
@@ -1491,6 +1513,12 @@ async def auto_resolve_conflicts(
 
     instructors, rooms, subjects = await _load_master_data()
 
+    max_time = (
+        payload.max_time_seconds
+        if payload.max_time_seconds is not None
+        else SOLVER_MAX_TIME_SECONDS
+    )
+
     try:
         result = await asyncio.to_thread(
             auto_resolve_schedule,
@@ -1499,7 +1527,7 @@ async def auto_resolve_conflicts(
             instructors,
             rooms,
             subjects,
-            payload.max_time_seconds,
+            max_time,
             SOLVER_NUM_WORKERS,
         )
     except SolverInfeasibleError as exc:
@@ -1517,12 +1545,39 @@ async def auto_resolve_conflicts(
     )
 
 
+_EXPORT_DAY_DISPLAY: dict[str, str] = {
+    "MTH": "M/TH",
+    "TF": "T/F",
+    "W": "W",
+    "S": "S",
+}
+_EXPORT_DAY_ORDER: dict[str, int] = {"MTH": 0, "TF": 1, "W": 2, "S": 3}
+_SEMESTER_FULL_NAMES: dict[str, str] = {
+    "1st Sem": "First Semester",
+    "2nd Sem": "Second Semester",
+    "Summer": "Summer",
+}
+
+
+def _format_semester_banner(sem_doc: dict[str, Any]) -> str:
+    term_raw = str(sem_doc.get("semester") or "")
+    term_full = _SEMESTER_FULL_NAMES.get(term_raw, term_raw or "Semester")
+    ay = str(sem_doc.get("academic_year") or "")
+    return f"{term_full} SY {ay}".strip()
+
+
+def _format_day_display(day_pattern: str) -> str:
+    return _EXPORT_DAY_DISPLAY.get(day_pattern.upper(), day_pattern.upper())
+
+
 @app.get("/api/schedules/{semester_id}/export")
 async def export_schedule(
     semester_id: str,
-    format: str = Query(default="csv", pattern=r"^csv$"),
+    view: Literal["class_list", "matrix"] = Query(default="class_list"),
+    format: Optional[str] = Query(default=None, pattern=r"^(csv|xlsx)$"),
+    day_pattern: str = Query(default="ALL"),
 ):
-    await _ensure_semester_exists(semester_id)
+    sem_doc = await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
 
     blocks = (
@@ -1531,62 +1586,125 @@ async def export_schedule(
         .sort([("day_pattern", 1), ("start_slot", 1), ("room_code", 1)])
         .to_list(length=None)
     )
-    instructors, _, subjects = await _load_master_data()
+    offerings = await db["section_offerings"].find({"semester_id": semester_id}).to_list(length=None)
+    instructors, rooms, subjects = await _load_master_data()
+
+    safe_sem = re.sub(r"[^A-Za-z0-9_-]", "_", semester_id)
+
+    if view == "matrix":
+        day_filter = (day_pattern or "ALL").strip().upper()
+        if day_filter != "ALL" and day_filter not in VALID_DAY_PATTERNS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid day_pattern '{day_pattern}'. Expected ALL, MTH, TF, W, or S.",
+            )
+
+        xlsx_bytes = build_schedule_matrix_xlsx(
+            semester_doc=sem_doc,
+            blocks=blocks,
+            rooms=rooms,
+            instructors=instructors,
+            subjects=subjects,
+            day_pattern=day_filter,
+        )
+        filename = f"Columban_CCS_Schedule_Matrix_{safe_sem}.xlsx"
+        return StreamingResponse(
+            io.BytesIO(xlsx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # Default: Formatted Columban College Semestral Class List (.CSV with UTF-8 BOM)
     ins_by_id = {i["instructor_id"]: i for i in instructors}
     subj_by_code = {s["subject_code"].upper(): s for s in subjects}
+    offerings_by_id = {o["offering_id"]: o for o in offerings}
+    sem_banner = _format_semester_banner(sem_doc)
 
     output = io.StringIO()
     writer = csv.writer(output)
+    writer.writerow(["COLUMBAN COLLEGE"])
+    writer.writerow(["No. 1, 1st St., New Asinan, Olongapo City 2200, Philippines"])
+    writer.writerow([])
+    writer.writerow(["Class List"])
+    writer.writerow([sem_banner])
+    writer.writerow([])
     writer.writerow(
         [
-            "Block ID",
-            "Subject Code(s)",
-            "Subject Title(s)",
-            "Section(s)",
-            "Enrollees",
-            "Day Pattern",
-            "Start Time",
-            "End Time",
-            "Room",
-            "Instructor ID",
-            "Instructor Name",
-            "Locked",
-            "Merged",
-            "Merge Reason",
-            "Source",
-            "Extra Load",
+            "#",
+            "Section",
+            "Subject Code",
+            "Description",
+            "Subject Area",
+            "Total Enrolled",
+            "Schedule",
+            "Professor",
         ]
     )
 
+    expanded_rows: list[tuple[str, str, str, str, str, str, str]] = []
     for blk in blocks:
-        subj_codes = blk.get("subject_codes") or []
-        titles = [subj_by_code.get(c, {}).get("subject_name", c) for c in subj_codes]
-        ins_name = ins_by_id.get(blk["instructor_id"], {}).get("name", blk["instructor_id"])
+        day_disp = _format_day_display(blk["day_pattern"])
+        start_compact = slot_to_compact_time_str(blk["start_slot"])
+        end_compact = slot_to_compact_time_str(blk["end_slot"])
+        schedule_str = f"{day_disp} | {start_compact}-{end_compact} | Room#{blk['room_code']}"
+        professor = ins_by_id.get(blk["instructor_id"], {}).get("name", blk["instructor_id"])
+
+        offering_ids = blk.get("offering_ids") or []
+        matched_offerings = [offerings_by_id[oid] for oid in offering_ids if oid in offerings_by_id]
+
+        if matched_offerings:
+            for off in matched_offerings:
+                sec = off.get("section_code") or f"{off['program']} {off['year_level']}-{off['section']}"
+                code = str(off["subject_code"]).upper()
+                subj_doc = subj_by_code.get(code, {})
+                desc = subj_doc.get("subject_name") or code
+                area = subj_doc.get("subject_area") or infer_subject_area(code, desc)
+                enrolled = (
+                    str(off["enrollee_size"])
+                    if off.get("enrollee_size") is not None
+                    else "_"
+                )
+                expanded_rows.append((sec, code, desc, area, enrolled, schedule_str, professor))
+        else:
+            # Fallback for ad-hoc manual blocks whose offering_ids are not persisted in section_offerings
+            sec_codes = blk.get("section_codes") or [""]
+            subj_codes = [str(c).upper() for c in (blk.get("subject_codes") or [""])]
+            if len(sec_codes) == len(subj_codes):
+                pairs = list(zip(sec_codes, subj_codes))
+            else:
+                pairs = [(sec, subj_codes[0]) for sec in sec_codes]
+            for sec, code in pairs:
+                subj_doc = subj_by_code.get(code, {})
+                desc = subj_doc.get("subject_name") or code
+                area = subj_doc.get("subject_area") or infer_subject_area(code, desc)
+                enrolled = (
+                    str(blk["combined_enrollee_size"])
+                    if len(pairs) == 1 and blk.get("combined_enrollee_size") is not None
+                    else "_"
+                )
+                expanded_rows.append((sec, code, desc, area, enrolled, schedule_str, professor))
+
+    expanded_rows.sort(key=lambda r: (r[0].upper(), r[1].upper()))
+    for idx_num, (sec, code, desc, area, enrolled, schedule_str, professor) in enumerate(
+        expanded_rows, start=1
+    ):
         writer.writerow(
             [
-                _safe_csv_cell(blk["block_id"]),
-                _safe_csv_cell(" / ".join(subj_codes)),
-                _safe_csv_cell(" / ".join(titles)),
-                _safe_csv_cell(", ".join(blk.get("section_codes") or [])),
-                blk["combined_enrollee_size"] if blk.get("combined_enrollee_size") is not None else "",
-                _safe_csv_cell(blk["day_pattern"]),
-                _safe_csv_cell(blk.get("start_time") or slot_to_time_str(blk["start_slot"])),
-                _safe_csv_cell(blk.get("end_time") or slot_to_time_str(blk["end_slot"])),
-                _safe_csv_cell(blk["room_code"]),
-                _safe_csv_cell(blk["instructor_id"]),
-                _safe_csv_cell(ins_name),
-                "Yes" if blk.get("is_locked") else "No",
-                "Yes" if blk.get("is_merged") else "No",
-                _safe_csv_cell(blk.get("merge_reason") or ""),
-                _safe_csv_cell(blk.get("source") or ""),
-                "Yes" if blk.get("is_extra_load") else "No",
+                idx_num,
+                _safe_csv_cell(sec),
+                _safe_csv_cell(code),
+                _safe_csv_cell(desc),
+                _safe_csv_cell(area),
+                _safe_csv_cell(enrolled),
+                _safe_csv_cell(schedule_str),
+                _safe_csv_cell(professor),
             ]
         )
 
-    safe_sem = re.sub(r"[^A-Za-z0-9_-]", "_", semester_id)
-    filename = f"AI-CES_CCS_Schedule_{safe_sem}.csv"
+    filename = f"Columban_CCS_Class_List_{safe_sem}.csv"
+    csv_with_bom = "\ufeff" + output.getvalue()
     return StreamingResponse(
-        iter([output.getvalue()]),
+        iter([csv_with_bom]),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

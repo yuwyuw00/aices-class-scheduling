@@ -10,6 +10,7 @@
 import type {
   CsvImportResponse,
   DayPattern,
+  ExportView,
   GenerateScheduleResponse,
   Instructor,
   MergeReason,
@@ -496,11 +497,76 @@ export const aicesApi = {
     );
   },
 
-  async exportScheduleCsv(semesterId: string): Promise<void> {
-    const filename = `AI-CES_CCS_Schedule_${semesterId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
+  async exportScheduleMatrix(semesterId: string, dayPattern = 'ALL'): Promise<void> {
+    const safeSem = semesterId.replace(/[^A-Za-z0-9_-]/g, '_');
+    const filename = `Columban_CCS_Schedule_Matrix_${safeSem}.xlsx`;
+    const normalizedDay = (dayPattern || 'ALL').toUpperCase();
+    const xlsxMime =
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+    const triggerBlobDownload = (blob: Blob) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    };
+
+    const downloadFallbackXlsx = () => {
+      const bytes = fallbackStore.exportScheduleMatrixXlsx(semesterId, normalizedDay);
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      triggerBlobDownload(new Blob([buffer], { type: xlsxMime }));
+    };
+
+    if (currentMode === 'fallback') {
+      downloadFallbackXlsx();
+      return;
+    }
+
+    const params = new URLSearchParams({
+      view: 'matrix',
+      day_pattern: normalizedDay,
+    });
+
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.detail || 'Excel Schedule Matrix export failed.');
+      }
+      const blob = await res.blob();
+      setBackendMode('live');
+      triggerBlobDownload(blob);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setBackendMode('fallback');
+        downloadFallbackXlsx();
+        return;
+      }
+      throw err;
+    }
+  },
+
+  async exportScheduleCsv(
+    semesterId: string,
+    view: ExportView = 'class_list',
+    dayPattern = 'ALL'
+  ): Promise<void> {
+    if (view === 'matrix') {
+      return this.exportScheduleMatrix(semesterId, dayPattern);
+    }
+
+    const safeSem = semesterId.replace(/[^A-Za-z0-9_-]/g, '_');
+    const filename = `Columban_CCS_Class_List_${safeSem}.csv`;
 
     const triggerDownload = (csvContent: string) => {
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const contentWithBom = csvContent.startsWith('\uFEFF') ? csvContent : `\uFEFF${csvContent}`;
+      const blob = new Blob([contentWithBom], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -512,22 +578,27 @@ export const aicesApi = {
     };
 
     if (currentMode === 'fallback') {
-      triggerDownload(fallbackStore.exportCsvText(semesterId));
+      triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL'));
       return;
     }
 
+    const params = new URLSearchParams({ view: 'class_list', format: 'csv' });
+
     try {
       const res = await fetch(
-        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?format=csv`
+        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`
       );
-      if (!res.ok) throw new Error('CSV export failed.');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.detail || 'CSV export failed.');
+      }
       const text = await res.text();
       setBackendMode('live');
       triggerDownload(text);
     } catch (err) {
       if (err instanceof TypeError) {
         setBackendMode('fallback');
-        triggerDownload(fallbackStore.exportCsvText(semesterId));
+        triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL'));
         return;
       }
       throw err;

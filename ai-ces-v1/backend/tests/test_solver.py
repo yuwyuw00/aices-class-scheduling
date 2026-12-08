@@ -11,7 +11,15 @@ import copy
 
 import pytest
 
-from backend.models import MAX_SLOT, get_duration_slots, slot_to_time_str, time_str_to_slot
+from backend.models import (
+    LUNCH_END_SLOT,
+    LUNCH_START_SLOT,
+    MAX_SLOT,
+    get_duration_slots,
+    overlaps_lunch,
+    slot_to_time_str,
+    time_str_to_slot,
+)
 from backend.seed import (
     DEFAULT_SEMESTER_ID,
     build_seed_initial_blocks,
@@ -105,6 +113,9 @@ def test_full_ccs_schedule_generation_zero_hard_conflicts(seed_dataset):
     assert hard_conflicts == [], f"Generated schedule has hard conflicts: {hard_conflicts}"
     assert result["metrics"]["status"] in ("OPTIMAL", "FEASIBLE")
     assert result["metrics"]["conflicts_remaining"] == 0
+    assert all(
+        not overlaps_lunch(int(b["start_slot"]), int(b["end_slot"])) for b in blocks
+    ), "Generated schedule must never overlap the fixed 12:00 PM – 01:00 PM lunch break"
 
     # Every offering must appear in exactly one block
     scheduled_offering_ids = [oid for b in blocks for oid in b["offering_ids"]]
@@ -270,7 +281,7 @@ def test_part_time_cap_and_full_time_extra_load_tagging():
         {
             "subject_code": "GED105",
             "subject_name": "Readings in Philippine History",
-            "program": "GED",
+            "subject_area": "College of Arts, Sciences, and Education",
             "lec_units": 3,
             "lab_units": 0,
             "total_units": 3,
@@ -356,7 +367,7 @@ def test_split_availability_windows_and_instructor_unavailable_conflict():
         {
             "subject_code": "GED105",
             "subject_name": "Readings in Philippine History",
-            "program": "GED",
+            "subject_area": "College of Arts, Sciences, and Education",
             "lec_units": 3,
             "lab_units": 0,
             "total_units": 3,
@@ -443,7 +454,7 @@ def test_instructor_forte_mismatch_is_soft_warning_and_preserved_by_auto_resolve
         {
             "subject_code": "GED105",
             "subject_name": "Readings in Philippine History",
-            "program": "GED",
+            "subject_area": "College of Arts, Sciences, and Education",
             "lec_units": 3,
             "lab_units": 0,
             "total_units": 3,
@@ -455,7 +466,7 @@ def test_instructor_forte_mismatch_is_soft_warning_and_preserved_by_auto_resolve
         {
             "subject_code": "CSM999X",
             "subject_name": "Special Topics in Quantum Computing",
-            "program": "BSCS",
+            "subject_area": "College of Computer Studies",
             "lec_units": 3,
             "lab_units": 0,
             "total_units": 3,
@@ -581,7 +592,7 @@ def test_optional_enrollee_size_schedules_without_overcapacity():
         {
             "subject_code": "MTH200_BC",
             "subject_name": "Calculus with Analytic Geometry",
-            "program": "BSCS",
+            "subject_area": "College of Arts, Sciences, and Education",
             "lec_units": 0,
             "lab_units": 0,
             "total_units": 0,
@@ -593,7 +604,7 @@ def test_optional_enrollee_size_schedules_without_overcapacity():
         {
             "subject_code": "PAF102",
             "subject_name": "PATHFit 2 - Exercise-based Fitness Activities",
-            "program": "GED",
+            "subject_area": "Physical Education",
             "lec_units": 2,
             "lab_units": 0,
             "total_units": 2,
@@ -662,3 +673,63 @@ def test_optional_enrollee_size_schedules_without_overcapacity():
     assert not any(c.type == "ROOM_OVERCAPACITY" for c in gen["conflicts"])
 
 
+def test_fixed_lunch_break_hard_constraint_and_auto_resolve(seed_dataset):
+    # Boundary checks for 12:00 PM (slot 10) – 01:00 PM (slot 12)
+    assert LUNCH_START_SLOT == 10
+    assert LUNCH_END_SLOT == 12
+    assert overlaps_lunch(7, 10) is False   # Ends exactly at 12:00 PM
+    assert overlaps_lunch(12, 15) is False  # Starts exactly at 01:00 PM
+    assert overlaps_lunch(9, 12) is True    # 11:30 AM – 01:00 PM
+    assert overlaps_lunch(10, 13) is True   # 12:00 PM – 01:30 PM
+    assert overlaps_lunch(11, 14) is True   # 12:30 PM – 02:00 PM
+    assert overlaps_lunch(8, 13) is True    # 11:00 AM – 01:30 PM (spans across lunch)
+
+    gen = generate_schedule(
+        semester_id=seed_dataset["semester_id"],
+        offerings=seed_dataset["offerings"],
+        existing_blocks=seed_dataset["initial_blocks"],
+        instructors=seed_dataset["instructors"],
+        rooms=seed_dataset["rooms"],
+        subjects=seed_dataset["subjects"],
+        enable_auto_merge=True,
+        max_time_seconds=15.0,
+    )
+    assert all(
+        not overlaps_lunch(int(b["start_slot"]), int(b["end_slot"])) for b in gen["blocks"]
+    )
+
+    # Manually push an unlocked block into the 12:00 PM – 01:00 PM lunch break
+    mutated = copy.deepcopy(gen["blocks"])
+    target = next(b for b in mutated if not b["is_locked"])
+    dur = int(target["end_slot"]) - int(target["start_slot"])
+    target["start_slot"] = LUNCH_START_SLOT
+    target["end_slot"] = LUNCH_START_SLOT + dur
+    target["start_time"] = slot_to_time_str(target["start_slot"])
+    target["end_time"] = slot_to_time_str(target["end_slot"])
+
+    pre_conflicts = validate_schedule(
+        mutated,
+        seed_dataset["instructors"],
+        seed_dataset["rooms"],
+        seed_dataset["subjects"],
+    )
+    lunch_conflicts = [c for c in pre_conflicts if c.type == "LUNCH_BREAK_VIOLATION"]
+    assert len(lunch_conflicts) == 1
+    assert lunch_conflicts[0].severity == "CRITICAL"
+    assert target["block_id"] in lunch_conflicts[0].affected_block_ids
+
+    # Auto-resolve must move the block cleanly out of the lunch break
+    resolved = auto_resolve_schedule(
+        semester_id=seed_dataset["semester_id"],
+        blocks=mutated,
+        instructors=seed_dataset["instructors"],
+        rooms=seed_dataset["rooms"],
+        subjects=seed_dataset["subjects"],
+        max_time_seconds=15.0,
+    )
+    assert resolved["metrics"]["conflicts_remaining"] == 0
+    assert all(
+        not overlaps_lunch(int(b["start_slot"]), int(b["end_slot"]))
+        for b in resolved["blocks"]
+    )
+    assert not any(c.type == "LUNCH_BREAK_VIOLATION" for c in resolved["conflicts"])

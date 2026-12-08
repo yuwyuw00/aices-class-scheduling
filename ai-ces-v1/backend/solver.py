@@ -3,21 +3,33 @@ AI-CES v1 — Google OR-Tools CP-SAT Timetabling & Minimal-Perturbation Auto-Res
 
 Discretization:
   07:00 AM -> slot 0 ... 09:00 PM -> slot 28 (28 half-hour slots).
+  Fixed Lunch Break: 12:00 PM -> slot 10 ... 01:00 PM -> slot 12 (excluded as hard rule).
 
-Modes:
-  1. generate_schedule():
-     Builds a complete conflict-free schedule for a semester from section_offerings,
-     strictly preserving all locked schedule blocks (`is_locked=True`), supporting
-     PATHFIT shared merging and low-enrollment equivalent merging.
-  2. auto_resolve_schedule():
-     Runs CP-SAT in minimal-perturbation mode on existing schedule blocks:
-     keeps all `is_locked=True` blocks completely fixed, maximizes keeping
-     non-conflicting unlocked blocks at their original (day, time, room, instructor),
-     resolves all collisions, and returns a human-readable `resolution_log`.
+Performance Optimizations:
+  1. Two-Pass Instructor Pruning:
+     - Pass 1 (Fast Forte-First Pass): restricts each unit to its `subject_forte`
+       instructors (falling back to all available instructors only for units with zero
+       matching forte instructors), solving quickly with a tight time budget (<= 8s).
+     - Pass 2 (Fallback All-Instructors Pass): runs only if Pass 1 returns INFEASIBLE
+       or UNKNOWN, widening all units to all available instructors with a strong soft
+       preference for `subject_forte` matches.
+  2. Fast Two-Stage `auto_resolve_schedule`:
+     - Stage 1 (Freeze Non-Conflicting Blocks): temporarily fixes all non-conflicting
+       blocks in place and relocates/reassigns only blocks affected by CRITICAL/HIGH
+       conflicts (typically solves in < 1 second).
+     - Stage 2 (Full Minimal-Perturbation Fallback): only if Stage 1 is INFEASIBLE,
+       unfreezes unlocked blocks, seeds CP-SAT with `model.AddHint(...)` from current
+       non-conflicting assignments, and solves with the remaining time budget.
+  3. Plateau Early-Stop Callback & Multi-Worker Config:
+     - Uses `min(8, os.cpu_count() or 4)` workers and 30.0s default time budget.
+     - Once a feasible solution is found and no improvement occurs for a short plateau
+       window, returns the best feasible solution cleanly instead of idling.
 """
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -28,15 +40,22 @@ from ortools.sat.python import cp_model
 
 from .models import (
     DayPattern,
+    LUNCH_END_SLOT,
+    LUNCH_START_SLOT,
     MAX_SLOT,
     MIN_SLOT,
     MergeReason,
     get_duration_slots,
     get_valid_days_for_weekly_hours,
+    overlaps_lunch,
     slot_to_time_str,
     time_str_to_slot,
 )
 from .validator import tag_extra_load_blocks, validate_schedule
+
+SOLVER_MAX_TIME_SECONDS: float = float(os.getenv("SOLVER_MAX_TIME_SECONDS", "30.0"))
+DEFAULT_NUM_WORKERS: int = min(8, os.cpu_count() or 4)
+PASS1_MAX_TIME_SECONDS: float = 8.0
 
 
 @dataclass
@@ -68,6 +87,68 @@ class SolverInfeasibleError(RuntimeError):
     """Raised when no feasible schedule satisfies all hard constraints."""
 
 
+class _NoSolutionError(RuntimeError):
+    """Internal signal when a single CP-SAT pass returns INFEASIBLE or UNKNOWN."""
+
+    def __init__(
+        self,
+        status_name: str,
+        elapsed_ms: float,
+        message: str,
+        pruned_any_unit: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.status_name = status_name
+        self.elapsed_ms = elapsed_ms
+        self.pruned_any_unit = pruned_any_unit
+
+
+class _FeasiblePlateauCallback(cp_model.CpSolverSolutionCallback):
+    """
+    Stops CP-SAT cleanly after at least one feasible solution is found and no
+    further objective improvement occurs for `plateau_seconds`.
+
+    The timer never starts before the first feasible solution, so CP-SAT uses
+    its full time budget while searching for initial feasibility.
+    """
+
+    def __init__(self, plateau_seconds: float = 1.5) -> None:
+        super().__init__()
+        self.plateau_seconds = plateau_seconds
+        self.solution_count = 0
+        self.best_objective: Optional[float] = None
+        self._lock = threading.Lock()
+        self._timer: Optional[threading.Timer] = None
+        self._closed = False
+
+    def on_solution_callback(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self.solution_count += 1
+            self.best_objective = float(self.ObjectiveValue())
+            if self._timer is not None:
+                self._timer.cancel()
+            if self.plateau_seconds > 0:
+                timer = threading.Timer(self.plateau_seconds, self._trigger_stop)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
+
+    def _trigger_stop(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+        self.StopSearch()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+
 def _room_compatible(room: dict[str, Any], unit: SchedulingUnit) -> bool:
     if (
         unit.combined_enrollee_size is not None
@@ -85,15 +166,35 @@ def _room_compatible(room: dict[str, Any], unit: SchedulingUnit) -> bool:
     return r_type in ("Lecture", "Special", "Laboratory")
 
 
+def _split_window_around_lunch(ws: int, we: int, duration_slots: int) -> list[tuple[int, int]]:
+    """Split a [ws, we) availability window around the fixed 12:00 PM–01:00 PM lunch break."""
+    sub_windows: list[tuple[int, int]] = []
+    morning_end = min(we, LUNCH_START_SLOT)
+    if morning_end - ws >= duration_slots:
+        sub_windows.append((ws, morning_end))
+    afternoon_start = max(ws, LUNCH_END_SLOT)
+    if we - afternoon_start >= duration_slots:
+        sub_windows.append((afternoon_start, we))
+    return sub_windows
+
+
 def _instructor_windows_for_day(
     instructor: dict[str, Any], day_pattern: DayPattern, duration_slots: int
 ) -> list[tuple[int, int]]:
-    """Return all valid (start_min, end_max) windows on `day_pattern` wide enough for `duration_slots`."""
+    """
+    Return tightened (start_min, end_max) availability windows on `day_pattern` that can
+    fit `duration_slots` without overlapping the fixed 12:00 PM–01:00 PM lunch break.
+
+    Because CP-SAT `start_var[d]` / `end_var[d]` domains already exclude every lunch-overlapping
+    placement, a single raw window spanning noon stays ONE bounding interval instead of
+    generating redundant per-half reified boolean variables.
+    """
     all_windows = instructor.get("preferred_time_windows") or []
     if not all_windows:
         if day_pattern not in (instructor.get("available_days") or []):
             return []
-        return [(MIN_SLOT, MAX_SLOT)] if (MAX_SLOT - MIN_SLOT) >= duration_slots else []
+        subs = _split_window_around_lunch(MIN_SLOT, MAX_SLOT, duration_slots)
+        return [(subs[0][0], subs[-1][1])] if subs else []
 
     raw_windows = [w for w in all_windows if w.get("day_pattern") == day_pattern]
     if not raw_windows:
@@ -103,8 +204,9 @@ def _instructor_windows_for_day(
     for w in raw_windows:
         ws = time_str_to_slot(w["start_time"])
         we = time_str_to_slot(w["end_time"])
-        if we - ws >= duration_slots:
-            valid.append((ws, we))
+        subs = _split_window_around_lunch(ws, we, duration_slots)
+        if subs:
+            valid.append((subs[0][0], subs[-1][1]))
     return valid
 
 
@@ -125,7 +227,9 @@ def _unit_from_offerings(
     unit_credits = max(int(s["total_units"]) for s in subj_objs)
     requires_lab = any(bool(s.get("requires_lab")) for s in subj_objs)
     is_pe_or_gym = any(bool(s.get("is_pe_or_gym")) for s in subj_objs)
-    known_sizes = [int(o["enrollee_size"]) for o in offerings_group if o.get("enrollee_size") is not None]
+    known_sizes = [
+        int(o["enrollee_size"]) for o in offerings_group if o.get("enrollee_size") is not None
+    ]
     combined_size: Optional[int] = sum(known_sizes) if known_sizes else None
     is_merged = len(offerings_group) > 1 or merge_reason is not None
 
@@ -222,7 +326,11 @@ def _group_unlocked_offerings(
 
     # 3. Auto-merge low-enrollment equivalent subjects across different sections
     max_lec_cap = max(
-        (int(r["student_capacity"]) for r in rooms if r["room_type"] in ("Lecture", "Special", "Laboratory")),
+        (
+            int(r["student_capacity"])
+            for r in rooms
+            if r["room_type"] in ("Lecture", "Special", "Laboratory")
+        ),
         default=45,
     )
     max_lab_cap = max(
@@ -295,12 +403,18 @@ def _solve_units_cpsat(
     rooms: list[dict[str, Any]],
     subjects: list[dict[str, Any]],
     minimal_perturbation: bool = False,
-    max_time_seconds: float = 15.0,
-    num_workers: int = 4,
-) -> tuple[list[dict[str, Any]], str, float, list[str], int]:
+    max_time_seconds: float = SOLVER_MAX_TIME_SECONDS,
+    num_workers: Optional[int] = None,
+    forte_only: bool = False,
+    hint_block_ids: Optional[set[str]] = None,
+    plateau_seconds: Optional[float] = None,
+) -> tuple[list[dict[str, Any]], str, float, list[str], int, bool]:
     """
     Core Google OR-Tools CP-SAT model shared by fresh schedule generation
     and minimal-perturbation conflict auto-resolution.
+
+    Returns:
+      (result_blocks, status_name, elapsed_ms, resolution_log, blocks_moved, pruned_any_unit)
     """
     t0 = time.perf_counter()
     model = cp_model.CpModel()
@@ -313,11 +427,11 @@ def _solve_units_cpsat(
     ins_intervals: dict[tuple[str, str], list[cp_model.IntervalVar]] = defaultdict(list)
     sec_intervals: dict[tuple[str, str], list[cp_model.IntervalVar]] = defaultdict(list)
 
-    locked_ins_loads: dict[str, int] = defaultdict(int)
-    locked_ins_units: dict[str, int] = defaultdict(int)
+    fixed_ins_loads: dict[str, int] = defaultdict(int)
+    fixed_ins_units: dict[str, int] = defaultdict(int)
 
     # ------------------------------------------------------------------
-    # 1. Register Immutable Locked Blocks as Fixed Intervals
+    # 1. Register Fixed Blocks (Locked + Temporarily Frozen Clean Blocks)
     # ------------------------------------------------------------------
     for idx, blk in enumerate(locked_blocks):
         day = blk["day_pattern"]
@@ -327,19 +441,19 @@ def _solve_units_cpsat(
         room_code = blk["room_code"].upper()
         ins_id = blk["instructor_id"]
 
-        fixed_iv = model.NewFixedSizeIntervalVar(start, dur, f"lock_iv_{idx}")
+        fixed_iv = model.NewFixedSizeIntervalVar(start, dur, f"fix_iv_{idx}")
         room_intervals[(room_code, day)].append(fixed_iv)
         ins_intervals[(ins_id, day)].append(fixed_iv)
         for sec in blk.get("section_codes") or []:
             sec_intervals[(sec, day)].append(fixed_iv)
 
-        locked_ins_loads[ins_id] += 1
+        fixed_ins_loads[ins_id] += 1
         subj_codes = blk.get("subject_codes") or []
         u_credits = max(
             (int(subjects_by_code[c]["total_units"]) for c in subj_codes if c in subjects_by_code),
             default=3,
         )
-        locked_ins_units[ins_id] += u_credits
+        fixed_ins_units[ins_id] += u_credits
 
     # ------------------------------------------------------------------
     # 2. Create Decision Variables for Unlocked Scheduling Units
@@ -347,9 +461,20 @@ def _solve_units_cpsat(
     ins_assigned_vars: dict[str, list[cp_model.IntVar]] = defaultdict(list)
     ins_assigned_units: dict[str, list[tuple[cp_model.IntVar, int]]] = defaultdict(list)
 
-    # Track variable handles per unit to extract solution
     unit_vars: dict[str, dict[str, Any]] = {}
     objective_terms: list[Any] = []
+    pruned_any_unit = False
+
+    # Pre-cache instructor windows per (ins_id, day_pattern, dur)
+    win_cache: dict[tuple[str, DayPattern, int], list[tuple[int, int]]] = {}
+
+    def get_cached_windows(
+        ins_obj: dict[str, Any], day_pat: DayPattern, dur_slots: int
+    ) -> list[tuple[int, int]]:
+        key = (ins_obj["instructor_id"], day_pat, dur_slots)
+        if key not in win_cache:
+            win_cache[key] = _instructor_windows_for_day(ins_obj, day_pat, dur_slots)
+        return win_cache[key]
 
     for u_idx, unit in enumerate(unlocked_units):
         # Compatible rooms
@@ -360,8 +485,6 @@ def _solve_units_cpsat(
                 f"for {'/'.join(unit.subject_codes)} ({', '.join(unit.section_codes)})."
             )
 
-        # Valid days for weekly_hours intersected with any instructor's availability
-        # (subject_forte is treated as a high-priority soft constraint rather than a hard filter)
         unit_subjs_set = {c.upper() for c in unit.subject_codes}
         forte_instructors = {
             ins["instructor_id"]
@@ -370,28 +493,62 @@ def _solve_units_cpsat(
         }
 
         base_days = get_valid_days_for_weekly_hours(unit.weekly_hours)
-        valid_instructors: list[str] = []
-        valid_days_set: set[DayPattern] = set()
+
+        # Compute all available instructors and forte-only subset for this unit
+        all_avail_instructors: list[str] = []
+        forte_avail_instructors: list[str] = []
+        all_days_by_ins: dict[str, set[DayPattern]] = {}
+
         for ins in instructors:
             ins_id = ins["instructor_id"]
-            has_any_window = False
+            ins_days: set[DayPattern] = set()
             for d in base_days:
                 dur = get_duration_slots(d, unit.weekly_hours)
-                if dur is not None and _instructor_windows_for_day(ins, d, dur):
-                    has_any_window = True
-                    valid_days_set.add(d)
-            if has_any_window:
-                valid_instructors.append(ins_id)
+                if dur is not None and get_cached_windows(ins, d, dur):
+                    ins_days.add(d)
+            if ins_days:
+                all_avail_instructors.append(ins_id)
+                all_days_by_ins[ins_id] = ins_days
+                if ins_id in forte_instructors:
+                    forte_avail_instructors.append(ins_id)
 
-        valid_days: list[DayPattern] = [d for d in base_days if d in valid_days_set]
-
-        if not valid_instructors or not valid_days:
+        if not all_avail_instructors:
             raise SolverInfeasibleError(
                 f"No valid day/time window available among faculty for "
                 f"{'/'.join(unit.subject_codes)} ({unit.weekly_hours} hrs/wk)."
             )
 
-        # Day selection + per-day interval
+        # Two-Pass Instructor Pruning:
+        # In Pass 1 (`forte_only=True`), restrict to matching `subject_forte` instructors
+        # (falling back to all available instructors only when zero forte instructors match).
+        # In minimal_perturbation mode, also retain `prev_instructor_id` if available so
+        # valid manual non-forte overrides are never forced to move.
+        if forte_only and forte_avail_instructors:
+            selected_set = set(forte_avail_instructors)
+            if (
+                minimal_perturbation
+                and unit.prev_instructor_id
+                and unit.prev_instructor_id in all_days_by_ins
+            ):
+                selected_set.add(unit.prev_instructor_id)
+            valid_instructors = [i for i in all_avail_instructors if i in selected_set]
+            if len(valid_instructors) < len(all_avail_instructors):
+                pruned_any_unit = True
+        else:
+            valid_instructors = all_avail_instructors
+
+        valid_days_set: set[DayPattern] = set()
+        for ins_id in valid_instructors:
+            valid_days_set.update(all_days_by_ins[ins_id])
+        valid_days: list[DayPattern] = [d for d in base_days if d in valid_days_set]
+
+        if not valid_days:
+            raise SolverInfeasibleError(
+                f"No valid day/time window available among faculty for "
+                f"{'/'.join(unit.subject_codes)} ({unit.weekly_hours} hrs/wk)."
+            )
+
+        # Day selection + per-day interval (lunch break excluded directly from domains)
         is_day: dict[DayPattern, cp_model.IntVar] = {}
         start_var: dict[DayPattern, cp_model.IntVar] = {}
         end_var: dict[DayPattern, cp_model.IntVar] = {}
@@ -399,9 +556,18 @@ def _solve_units_cpsat(
         for d in valid_days:
             dur = get_duration_slots(d, unit.weekly_hours)
             assert dur is not None
+            valid_starts = [
+                s
+                for s in range(MIN_SLOT, MAX_SLOT - dur + 1)
+                if not overlaps_lunch(s, s + dur)
+            ]
             d_bool = model.NewBoolVar(f"u{u_idx}_day_{d}")
-            s_var = model.NewIntVar(MIN_SLOT, MAX_SLOT - dur, f"u{u_idx}_s_{d}")
-            e_var = model.NewIntVar(MIN_SLOT + dur, MAX_SLOT, f"u{u_idx}_e_{d}")
+            s_var = model.NewIntVarFromDomain(
+                cp_model.Domain.FromValues(valid_starts), f"u{u_idx}_s_{d}"
+            )
+            e_var = model.NewIntVarFromDomain(
+                cp_model.Domain.FromValues([s + dur for s in valid_starts]), f"u{u_idx}_e_{d}"
+            )
             iv = model.NewOptionalIntervalVar(s_var, dur, e_var, d_bool, f"u{u_idx}_iv_{d}")
 
             is_day[d] = d_bool
@@ -470,7 +636,7 @@ def _solve_units_cpsat(
             for d in valid_days:
                 dur = get_duration_slots(d, unit.weekly_hours)
                 assert dur is not None
-                windows = _instructor_windows_for_day(ins_obj, d, dur)
+                windows = get_cached_windows(ins_obj, d, dur)
                 if not windows:
                     # Instructor unavailable on day d
                     model.Add(is_day[d] + i_bool <= 1)
@@ -487,8 +653,10 @@ def _solve_units_cpsat(
                     # Enforce preferred time window containment
                     if len(windows) == 1:
                         ws, we = windows[0]
-                        model.Add(start_var[d] >= ws).OnlyEnforceIf(active_id)
-                        model.Add(end_var[d] <= we).OnlyEnforceIf(active_id)
+                        if ws > MIN_SLOT:
+                            model.Add(start_var[d] >= ws).OnlyEnforceIf(active_id)
+                        if we < MAX_SLOT:
+                            model.Add(end_var[d] <= we).OnlyEnforceIf(active_id)
                     else:
                         win_bools = []
                         for w_idx, (ws, we) in enumerate(windows):
@@ -509,10 +677,16 @@ def _solve_units_cpsat(
             if unit.prev_day in is_day and unit.prev_start_slot is not None:
                 pd = unit.prev_day
                 dur = get_duration_slots(pd, unit.weekly_hours)
-                if dur is not None and MIN_SLOT <= unit.prev_start_slot <= MAX_SLOT - dur:
+                if (
+                    dur is not None
+                    and MIN_SLOT <= unit.prev_start_slot <= MAX_SLOT - dur
+                    and not overlaps_lunch(unit.prev_start_slot, unit.prev_start_slot + dur)
+                ):
                     at_prev_start = model.NewBoolVar(f"u{u_idx}_prev_s")
                     model.Add(start_var[pd] == unit.prev_start_slot).OnlyEnforceIf(at_prev_start)
-                    model.Add(start_var[pd] != unit.prev_start_slot).OnlyEnforceIf(at_prev_start.Not())
+                    model.Add(start_var[pd] != unit.prev_start_slot).OnlyEnforceIf(
+                        at_prev_start.Not()
+                    )
 
                     same_slot_var = model.NewBoolVar(f"u{u_idx}_same_slot")
                     model.AddBoolAnd([is_day[pd], at_prev_start]).OnlyEnforceIf(same_slot_var)
@@ -538,6 +712,29 @@ def _solve_units_cpsat(
                     [same_slot_var.Not(), same_room_var.Not(), same_ins_var.Not()]
                 ).OnlyEnforceIf(unchanged.Not())
                 objective_terms.append(1000 * unchanged)
+
+        # Warm-start CP-SAT with hints from current non-conflicting assignments (Stage 2 fallback)
+        if hint_block_ids and unit.block_id in hint_block_ids:
+            if unit.prev_day in is_day and unit.prev_start_slot is not None:
+                pd = unit.prev_day
+                dur_pd = get_duration_slots(pd, unit.weekly_hours)
+                if (
+                    dur_pd is not None
+                    and MIN_SLOT <= unit.prev_start_slot <= MAX_SLOT - dur_pd
+                    and not overlaps_lunch(unit.prev_start_slot, unit.prev_start_slot + dur_pd)
+                ):
+                    for d_key, d_var in is_day.items():
+                        model.AddHint(d_var, 1 if d_key == pd else 0)
+                    model.AddHint(start_var[pd], unit.prev_start_slot)
+                    model.AddHint(end_var[pd], unit.prev_start_slot + dur_pd)
+            if unit.prev_room_code and unit.prev_room_code.upper() in assign_room:
+                pr = unit.prev_room_code.upper()
+                for r_key, r_var in assign_room.items():
+                    model.AddHint(r_var, 1 if r_key == pr else 0)
+            if unit.prev_instructor_id and unit.prev_instructor_id in assign_ins:
+                pi = unit.prev_instructor_id
+                for i_key, i_var in assign_ins.items():
+                    model.AddHint(i_var, 1 if i_key == pi else 0)
 
         unit_vars[unit.unit_id] = {
             "unit": unit,
@@ -568,8 +765,8 @@ def _solve_units_cpsat(
         ins_id = ins["instructor_id"]
         assigned_load_vars = ins_assigned_vars.get(ins_id, [])
         assigned_unit_pairs = ins_assigned_units.get(ins_id, [])
-        base_loads = locked_ins_loads.get(ins_id, 0)
-        base_units = locked_ins_units.get(ins_id, 0)
+        base_loads = fixed_ins_loads.get(ins_id, 0)
+        base_units = fixed_ins_units.get(ins_id, 0)
 
         max_reg_loads = int(ins.get("max_regular_loads", 8))
         max_reg_units = max_reg_loads * 3
@@ -585,20 +782,22 @@ def _solve_units_cpsat(
             model.Add(total_units_expr <= max_reg_units)
         else:
             # Full-Time: regular cap 8 loads / 24 units; allow extra load up to +4 loads with heavy penalty
-            max_ceiling_loads = max_reg_loads + 4
+            max_ceiling_loads = max(max_reg_loads + 4, base_loads)
             model.Add(total_loads_expr <= max_ceiling_loads)
 
-            extra_loads = model.NewIntVar(0, max_ceiling_loads, f"extra_loads_{ins_id}")
-            model.Add(extra_loads >= total_loads_expr - max_reg_loads)
-            objective_terms.append(-150 * extra_loads)
+            if assigned_load_vars:
+                extra_loads = model.NewIntVar(0, max_ceiling_loads, f"extra_loads_{ins_id}")
+                model.Add(extra_loads >= total_loads_expr - max_reg_loads)
+                objective_terms.append(-150 * extra_loads)
 
-            extra_units = model.NewIntVar(0, max_ceiling_loads * 6, f"extra_units_{ins_id}")
-            model.Add(extra_units >= total_units_expr - max_reg_units)
-            objective_terms.append(-40 * extra_units)
+                max_ceiling_units = max(max_ceiling_loads * 6, base_units)
+                extra_units = model.NewIntVar(0, max_ceiling_units, f"extra_units_{ins_id}")
+                model.Add(extra_units >= total_units_expr - max_reg_units)
+                objective_terms.append(-40 * extra_units)
 
         # Mild load-balancing penalty in fresh generation mode (avoid dumping all classes on 1 instructor)
         if not minimal_perturbation and assigned_load_vars:
-            above_mid = model.NewIntVar(0, max_reg_loads + 4, f"bal_{ins_id}")
+            above_mid = model.NewIntVar(0, max(max_reg_loads + 4, base_loads), f"bal_{ins_id}")
             target_mid = max(1, max_reg_loads - 2)
             model.Add(above_mid >= total_loads_expr - target_mid)
             objective_terms.append(-6 * above_mid)
@@ -610,17 +809,39 @@ def _solve_units_cpsat(
     # 5. Solve with CP-SAT
     # ------------------------------------------------------------------
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max_time_seconds
-    solver.parameters.num_search_workers = num_workers
+    solver.parameters.max_time_in_seconds = max(0.5, float(max_time_seconds))
+    effective_workers = (
+        min(8, max(1, int(num_workers)))
+        if num_workers is not None
+        else min(8, os.cpu_count() or 4)
+    )
+    solver.parameters.num_search_workers = effective_workers
 
-    status = solver.Solve(model)
+    callback: Optional[_FeasiblePlateauCallback] = None
+    if plateau_seconds is not None and plateau_seconds > 0:
+        callback = _FeasiblePlateauCallback(plateau_seconds=plateau_seconds)
+
+    try:
+        if callback is not None:
+            status = solver.Solve(model, callback)
+        else:
+            status = solver.Solve(model)
+    finally:
+        if callback is not None:
+            callback.close()
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     status_name = solver.StatusName(status)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raise SolverInfeasibleError(
-            f"CP-SAT solver terminated with status {status_name} ({elapsed_ms} ms). "
-            "Check locked block conflicts, instructor availability windows, or room capacities."
+        raise _NoSolutionError(
+            status_name=status_name,
+            elapsed_ms=elapsed_ms,
+            message=(
+                f"CP-SAT solver terminated with status {status_name} ({elapsed_ms} ms). "
+                "Check locked block conflicts, instructor availability windows, or room capacities."
+            ),
+            pruned_any_unit=pruned_any_unit,
         )
 
     # ------------------------------------------------------------------
@@ -703,7 +924,79 @@ def _solve_units_cpsat(
         )
 
     tag_extra_load_blocks(result_blocks, subjects_by_code, instructors_by_id)
-    return result_blocks, status_name, elapsed_ms, resolution_log, blocks_moved
+    return result_blocks, status_name, elapsed_ms, resolution_log, blocks_moved, pruned_any_unit
+
+
+def _solve_two_pass(
+    semester_id: str,
+    fixed_blocks: list[dict[str, Any]],
+    unlocked_units: list[SchedulingUnit],
+    instructors: list[dict[str, Any]],
+    rooms: list[dict[str, Any]],
+    subjects: list[dict[str, Any]],
+    minimal_perturbation: bool,
+    max_time_seconds: float,
+    num_workers: Optional[int],
+    hint_block_ids: Optional[set[str]] = None,
+    pass1_cap_seconds: float = PASS1_MAX_TIME_SECONDS,
+    plateau_seconds: Optional[float] = 1.5,
+) -> tuple[list[dict[str, Any]], str, float, list[str], int]:
+    """
+    Two-Pass Instructor Pruning Orchestrator:
+    - Pass 1 (Fast Forte-First Pass): prunes candidate instructors to `subject_forte` matches
+      (falling back per-unit to all available instructors only when zero forte instructors match)
+      and solves within `min(pass1_cap_seconds, max_time_seconds * 0.5)`.
+    - Pass 2 (Fallback All-Instructors Pass): only runs if Pass 1 returns INFEASIBLE or UNKNOWN,
+      widening every unit to all available instructors with a strong soft `subject_forte` bonus
+      using the remaining time budget.
+    """
+    t_start = time.perf_counter()
+    pass1_limit = min(pass1_cap_seconds, max(1.0, max_time_seconds * 0.5))
+
+    try:
+        blocks, status_name, _, res_log, moved, _ = _solve_units_cpsat(
+            semester_id=semester_id,
+            locked_blocks=fixed_blocks,
+            unlocked_units=unlocked_units,
+            instructors=instructors,
+            rooms=rooms,
+            subjects=subjects,
+            minimal_perturbation=minimal_perturbation,
+            max_time_seconds=pass1_limit,
+            num_workers=num_workers,
+            forte_only=True,
+            hint_block_ids=hint_block_ids,
+            plateau_seconds=plateau_seconds,
+        )
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        return blocks, status_name, total_ms, res_log, moved
+    except _NoSolutionError as exc:
+        # If Pass 1 proved INFEASIBLE without pruning any instructor, Pass 2 would be identical
+        if exc.status_name == "INFEASIBLE" and not exc.pruned_any_unit:
+            raise SolverInfeasibleError(str(exc)) from exc
+
+    elapsed_s = time.perf_counter() - t_start
+    remaining_s = max(2.0, max_time_seconds - elapsed_s)
+
+    try:
+        blocks, status_name, _, res_log, moved, _ = _solve_units_cpsat(
+            semester_id=semester_id,
+            locked_blocks=fixed_blocks,
+            unlocked_units=unlocked_units,
+            instructors=instructors,
+            rooms=rooms,
+            subjects=subjects,
+            minimal_perturbation=minimal_perturbation,
+            max_time_seconds=remaining_s,
+            num_workers=num_workers,
+            forte_only=False,
+            hint_block_ids=hint_block_ids,
+            plateau_seconds=plateau_seconds,
+        )
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        return blocks, status_name, total_ms, res_log, moved
+    except _NoSolutionError as exc:
+        raise SolverInfeasibleError(str(exc)) from exc
 
 
 def generate_schedule(
@@ -715,8 +1008,8 @@ def generate_schedule(
     subjects: list[dict[str, Any]],
     enable_auto_merge: bool = True,
     low_enrollment_threshold: int = 22,
-    max_time_seconds: float = 15.0,
-    num_workers: int = 4,
+    max_time_seconds: float = SOLVER_MAX_TIME_SECONDS,
+    num_workers: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Generate a full conflict-free schedule for `semester_id` while strictly preserving
@@ -742,9 +1035,9 @@ def generate_schedule(
         low_enrollment_threshold=low_enrollment_threshold,
     )
 
-    blocks, status_name, elapsed_ms, _, _ = _solve_units_cpsat(
+    blocks, status_name, elapsed_ms, _, _ = _solve_two_pass(
         semester_id=semester_id,
-        locked_blocks=locked_blocks,
+        fixed_blocks=locked_blocks,
         unlocked_units=units,
         instructors=instructors,
         rooms=rooms,
@@ -752,6 +1045,8 @@ def generate_schedule(
         minimal_perturbation=False,
         max_time_seconds=max_time_seconds,
         num_workers=num_workers,
+        pass1_cap_seconds=PASS1_MAX_TIME_SECONDS,
+        plateau_seconds=1.5,
     )
 
     conflicts = validate_schedule(blocks, instructors, rooms, subjects)
@@ -779,21 +1074,59 @@ def generate_schedule(
     }
 
 
+def _build_unit_from_block(
+    blk: dict[str, Any], subjects_by_code: dict[str, dict[str, Any]]
+) -> SchedulingUnit:
+    subj_codes = [c.upper() for c in (blk.get("subject_codes") or [])]
+    subj_objs = [subjects_by_code[c] for c in subj_codes if c in subjects_by_code]
+    if not subj_objs:
+        raise SolverInfeasibleError(
+            f"Block {blk['block_id']} references unknown subject(s): {subj_codes}"
+        )
+    return SchedulingUnit(
+        unit_id=blk["block_id"],
+        block_id=blk["block_id"],
+        offering_ids=list(blk.get("offering_ids") or []),
+        subject_codes=subj_codes,
+        section_codes=list(blk.get("section_codes") or []),
+        combined_enrollee_size=(
+            int(blk["combined_enrollee_size"])
+            if blk.get("combined_enrollee_size") is not None
+            else None
+        ),
+        weekly_hours=max(int(s["weekly_hours"]) for s in subj_objs),
+        unit_credits=max(int(s["total_units"]) for s in subj_objs),
+        requires_lab=any(bool(s.get("requires_lab")) for s in subj_objs),
+        is_pe_or_gym=any(bool(s.get("is_pe_or_gym")) for s in subj_objs),
+        is_merged=bool(blk.get("is_merged", False)),
+        merge_reason=blk.get("merge_reason"),
+        prev_day=blk.get("day_pattern"),
+        prev_start_slot=int(blk["start_slot"]),
+        prev_room_code=blk.get("room_code"),
+        prev_instructor_id=blk.get("instructor_id"),
+        prev_source=blk.get("source", "AI_GENERATED"),
+    )
+
+
 def auto_resolve_schedule(
     semester_id: str,
     existing_blocks: list[dict[str, Any]],
     instructors: list[dict[str, Any]],
     rooms: list[dict[str, Any]],
     subjects: list[dict[str, Any]],
-    max_time_seconds: float = 15.0,
-    num_workers: int = 4,
+    max_time_seconds: float = SOLVER_MAX_TIME_SECONDS,
+    num_workers: Optional[int] = None,
 ) -> dict[str, Any]:
     """
-    Minimal-perturbation CP-SAT conflict resolver:
-    - Keeps all `is_locked=True` blocks strictly fixed.
-    - Maximizes retaining non-conflicting unlocked blocks in place.
-    - Reassigns colliding/invalid unlocked blocks and returns a human-readable `resolution_log`.
+    Fast Two-Stage Minimal-Perturbation CP-SAT Conflict Resolver:
+    - Stage 1 (Freeze Non-Conflicting Blocks): keeps all locked blocks and all
+      non-conflicting unlocked blocks frozen in place, relocating/reassigning only
+      blocks referenced by CRITICAL/HIGH conflicts (typically < 1 second).
+    - Stage 2 (Full Minimal-Perturbation Fallback): only if Stage 1 is INFEASIBLE,
+      unfreezes unlocked blocks, seeds CP-SAT with `model.AddHint(...)` from current
+      non-conflicting assignments, and solves with Two-Pass Instructor Pruning.
     """
+    t_total = time.perf_counter()
     subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
     instructors_by_id = {i["instructor_id"]: i for i in instructors}
 
@@ -838,54 +1171,72 @@ def auto_resolve_schedule(
             + "; ".join(c.message for c in locked_conflicts)
         )
 
-    unlocked_units: list[SchedulingUnit] = []
-    for blk in unlocked_blocks:
-        subj_codes = [c.upper() for c in (blk.get("subject_codes") or [])]
-        subj_objs = [subjects_by_code[c] for c in subj_codes if c in subjects_by_code]
-        if not subj_objs:
-            raise SolverInfeasibleError(
-                f"Block {blk['block_id']} references unknown subject(s): {subj_codes}"
+    affected_block_ids: set[str] = {
+        bid for c in pre_hard_conflicts for bid in c.affected_block_ids
+    }
+    conflicting_unlocked = [b for b in unlocked_blocks if b["block_id"] in affected_block_ids]
+    clean_unlocked = [b for b in unlocked_blocks if b["block_id"] not in affected_block_ids]
+
+    resolved_blocks: Optional[list[dict[str, Any]]] = None
+    status_name = "UNKNOWN"
+    resolution_log: list[str] = []
+    blocks_moved = 0
+
+    # ------------------------------------------------------------------
+    # Stage 1: Freeze Non-Conflicting Blocks & Relocate Only Conflicting Blocks
+    # ------------------------------------------------------------------
+    if conflicting_unlocked:
+        stage1_units = [_build_unit_from_block(b, subjects_by_code) for b in conflicting_unlocked]
+        stage1_fixed = locked_blocks + clean_unlocked
+        stage1_budget = min(PASS1_MAX_TIME_SECONDS, max(2.0, max_time_seconds * 0.4))
+        try:
+            resolved_blocks, status_name, _, resolution_log, blocks_moved = _solve_two_pass(
+                semester_id=semester_id,
+                fixed_blocks=stage1_fixed,
+                unlocked_units=stage1_units,
+                instructors=instructors,
+                rooms=rooms,
+                subjects=subjects,
+                minimal_perturbation=True,
+                max_time_seconds=stage1_budget,
+                num_workers=num_workers,
+                pass1_cap_seconds=min(4.0, stage1_budget * 0.6),
+                plateau_seconds=0.8,
             )
-        unlocked_units.append(
-            SchedulingUnit(
-                unit_id=blk["block_id"],
-                block_id=blk["block_id"],
-                offering_ids=list(blk.get("offering_ids") or []),
-                subject_codes=subj_codes,
-                section_codes=list(blk.get("section_codes") or []),
-                combined_enrollee_size=(
-                    int(blk["combined_enrollee_size"])
-                    if blk.get("combined_enrollee_size") is not None
-                    else None
-                ),
-                weekly_hours=max(int(s["weekly_hours"]) for s in subj_objs),
-                unit_credits=max(int(s["total_units"]) for s in subj_objs),
-                requires_lab=any(bool(s.get("requires_lab")) for s in subj_objs),
-                is_pe_or_gym=any(bool(s.get("is_pe_or_gym")) for s in subj_objs),
-                is_merged=bool(blk.get("is_merged", False)),
-                merge_reason=blk.get("merge_reason"),
-                prev_day=blk.get("day_pattern"),
-                prev_start_slot=int(blk["start_slot"]),
-                prev_room_code=blk.get("room_code"),
-                prev_instructor_id=blk.get("instructor_id"),
-                prev_source=blk.get("source", "AI_GENERATED"),
-            )
+        except SolverInfeasibleError:
+            # Stage 1 could not resolve without shifting a non-conflicting block -> Stage 2
+            resolved_blocks = None
+
+    # ------------------------------------------------------------------
+    # Stage 2: Full Minimal-Perturbation Fallback with Warm-Start Hints
+    # ------------------------------------------------------------------
+    if resolved_blocks is None:
+        all_unlocked_units = [_build_unit_from_block(b, subjects_by_code) for b in unlocked_blocks]
+        hint_ids = {b["block_id"] for b in clean_unlocked}
+        elapsed_so_far = time.perf_counter() - t_total
+        stage2_budget = max(3.0, max_time_seconds - elapsed_so_far)
+
+        resolved_blocks, status_name, _, resolution_log, blocks_moved = _solve_two_pass(
+            semester_id=semester_id,
+            fixed_blocks=locked_blocks,
+            unlocked_units=all_unlocked_units,
+            instructors=instructors,
+            rooms=rooms,
+            subjects=subjects,
+            minimal_perturbation=True,
+            max_time_seconds=stage2_budget,
+            num_workers=num_workers,
+            hint_block_ids=hint_ids,
+            pass1_cap_seconds=min(PASS1_MAX_TIME_SECONDS, stage2_budget * 0.45),
+            plateau_seconds=1.5,
         )
 
-    resolved_blocks, status_name, elapsed_ms, resolution_log, blocks_moved = _solve_units_cpsat(
-        semester_id=semester_id,
-        locked_blocks=locked_blocks,
-        unlocked_units=unlocked_units,
-        instructors=instructors,
-        rooms=rooms,
-        subjects=subjects,
-        minimal_perturbation=True,
-        max_time_seconds=max_time_seconds,
-        num_workers=num_workers,
-    )
+    elapsed_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
 
     if not resolution_log:
-        resolution_log = ["All schedule blocks already satisfied every hard constraint; 0 changes needed."]
+        resolution_log = [
+            "All schedule blocks already satisfied every hard constraint; 0 changes needed."
+        ]
 
     conflicts = validate_schedule(resolved_blocks, instructors, rooms, subjects)
     hard_conflicts = [c for c in conflicts if c.severity in ("CRITICAL", "HIGH")]

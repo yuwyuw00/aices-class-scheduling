@@ -2,6 +2,8 @@ import type { DayPattern } from '../types/aices';
 
 export const MIN_SLOT = 0; // 07:00 AM
 export const MAX_SLOT = 28; // 09:00 PM
+export const LUNCH_START_SLOT = 10; // 12:00 PM
+export const LUNCH_END_SLOT = 12; // 01:00 PM
 export const DAY_PATTERNS: DayPattern[] = ['MTH', 'TF', 'W', 'S'];
 
 export const DAY_PATTERN_LABELS: Record<DayPattern, string> = {
@@ -73,8 +75,16 @@ export function formatTime12h(value: string): string {
   return slotToTimeStr(timeStrToSlot(value));
 }
 
-export function getValidStartSlots(durationSlots: number): number[] {
-  return ALL_START_SLOTS.filter((s) => s + durationSlots <= MAX_SLOT);
+export function overlapsLunch(startSlot: number, endSlot: number): boolean {
+  return startSlot < LUNCH_END_SLOT && endSlot > LUNCH_START_SLOT;
+}
+
+export function getValidStartSlots(durationSlots: number, excludeLunch = false): number[] {
+  return ALL_START_SLOTS.filter(
+    (s) =>
+      s + durationSlots <= MAX_SLOT &&
+      (!excludeLunch || !overlapsLunch(s, s + durationSlots))
+  );
 }
 
 export const ALL_START_SLOTS: number[] = Array.from({ length: MAX_SLOT }, (_, i) => i);

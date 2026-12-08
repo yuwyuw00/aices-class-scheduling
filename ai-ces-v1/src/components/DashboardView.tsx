@@ -123,8 +123,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const durationSlots = selectedSubject
     ? getDurationSlots(effectiveDay, selectedSubject.weekly_hours) ?? 3
     : 3;
-  const clampedStart = Math.min(startSlot, MAX_SLOT - durationSlots);
-  const endSlot = clampedStart + durationSlots;
+  const validStartSlots = getValidStartSlots(durationSlots, true);
+  const effectiveStart = validStartSlots.includes(startSlot)
+    ? startSlot
+    : validStartSlots[0] ?? 0;
+  const endSlot = effectiveStart + durationSlots;
 
   const lockedBlocks = useMemo(
     () =>
@@ -198,7 +201,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         instructor_id: instructorId,
         room_code: roomCode,
         day_pattern: effectiveDay,
-        start_slot: clampedStart,
+        start_slot: effectiveStart,
         end_slot: endSlot,
         is_locked: true,
         is_merged: false,
@@ -668,15 +671,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
               <div>
                 <label htmlFor="lock-start" className="block text-xs font-medium text-slate-600 mb-1">
-                  Time Slot ({(durationSlots * 0.5).toFixed(1)}h · up to {slotToTimeStr(MAX_SLOT)})
+                  Time Slot ({(durationSlots * 0.5).toFixed(1)}h · 12–1 PM lunch blocked)
                 </label>
                 <select
                   id="lock-start"
-                  value={clampedStart}
+                  value={effectiveStart}
                   onChange={(e) => setStartSlot(Number(e.target.value))}
                   className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
                 >
-                  {getValidStartSlots(durationSlots).map((s) => (
+                  {validStartSlots.map((s) => (
                     <option key={s} value={s}>
                       {slotToTimeStr(s)} – {slotToTimeStr(s + durationSlots)}
                     </option>

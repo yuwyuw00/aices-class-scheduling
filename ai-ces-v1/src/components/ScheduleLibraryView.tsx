@@ -1,16 +1,20 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   ArrowRight,
+  ChevronDown,
   Clock,
   Download,
+  FileSpreadsheet,
   Plus,
   RotateCcw,
+  Table2,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  ExportView,
   Semester,
   SemesterStatus,
   SemesterTerm,
@@ -25,7 +29,7 @@ interface ScheduleLibraryViewProps {
   activeConflictCount: number;
   hasUnsavedChanges: boolean;
   onSelectAndOpen: (semesterId: string) => void;
-  onExportCsv: (semesterId: string) => Promise<void>;
+  onExportCsv: (semesterId: string, view: ExportView, dayPattern?: string) => Promise<void>;
   onUpdateStatus: (semesterId: string, status: SemesterStatus) => Promise<void>;
   onCreateSemester: (payload: {
     semester_id: string;
@@ -63,6 +67,29 @@ export const ScheduleLibraryView: React.FC<ScheduleLibraryViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
+  const [openExportMenuId, setOpenExportMenuId] = useState<string | null>(null);
+  const exportMenuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openExportMenuId) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (
+        exportMenuContainerRef.current &&
+        !exportMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenExportMenuId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenExportMenuId(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openExportMenuId]);
 
   // Soft-Delete Confirmation Modal
   const [deleteTarget, setDeleteTarget] = useState<Semester | null>(null);
@@ -112,10 +139,11 @@ export const ScheduleLibraryView: React.FC<ScheduleLibraryViewProps> = ({
     }
   };
 
-  const handleExport = async (semesterId: string) => {
+  const handleExport = async (semesterId: string, view: ExportView) => {
+    setOpenExportMenuId(null);
     setExportingId(semesterId);
     try {
-      await onExportCsv(semesterId);
+      await onExportCsv(semesterId, view, 'ALL');
     } finally {
       setExportingId(null);
     }
@@ -245,7 +273,7 @@ export const ScheduleLibraryView: React.FC<ScheduleLibraryViewProps> = ({
 
       {/* Active Schedules Table */}
       {libraryTab === 'active' ? (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="bg-white border border-slate-200 rounded-lg">
           {semesters.length === 0 ? (
             <div className="p-10 text-center space-y-3">
               <p className="text-sm font-semibold text-slate-800">No active semester schedules.</p>
@@ -264,22 +292,23 @@ export const ScheduleLibraryView: React.FC<ScheduleLibraryViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto md:overflow-visible">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
-                    <th className="py-3 px-5">Semester ID</th>
+                    <th className="py-3 px-5 rounded-tl-lg">Semester ID</th>
                     <th className="py-3 px-5">Academic Year &amp; Term</th>
                     <th className="py-3 px-5 text-right">Blocks</th>
                     <th className="py-3 px-5">Status</th>
                     <th className="py-3 px-5">Last Updated</th>
-                    <th className="py-3 px-5 text-right">Actions</th>
+                    <th className="py-3 px-5 text-right rounded-tr-lg">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {semesters.map((sem) => {
                     const isActive = sem.semester_id === activeSemesterId;
                     const blockCount = getSemesterBlockCount(sem);
+                    const isExportOpen = openExportMenuId === sem.semester_id;
                     return (
                       <tr
                         key={sem.semester_id}
@@ -320,17 +349,69 @@ export const ScheduleLibraryView: React.FC<ScheduleLibraryViewProps> = ({
                         </td>
                         <td className="py-4 px-5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={exportingId === sem.semester_id}
-                              onClick={() => handleExport(sem.semester_id)}
-                              className="px-3 py-1.5 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                            <div
+                              className="relative"
+                              ref={isExportOpen ? exportMenuContainerRef : undefined}
                             >
-                              <Download className="w-3.5 h-3.5 text-teal-700" />
-                              <span>
-                                {exportingId === sem.semester_id ? 'Exporting...' : 'Export .CSV'}
-                              </span>
-                            </button>
+                              <button
+                                type="button"
+                                disabled={exportingId === sem.semester_id}
+                                onClick={() =>
+                                  setOpenExportMenuId((prev) =>
+                                    prev === sem.semester_id ? null : sem.semester_id
+                                  )
+                                }
+                                aria-haspopup="menu"
+                                aria-expanded={isExportOpen}
+                                className="px-3 py-1.5 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5 text-teal-700" />
+                                <span>
+                                  {exportingId === sem.semester_id ? 'Exporting...' : 'Export'}
+                                </span>
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                              </button>
+
+                              {isExportOpen && (
+                                <div
+                                  role="menu"
+                                  className="absolute right-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-lg shadow-lg py-1.5 z-30 text-left whitespace-normal"
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => void handleExport(sem.semester_id, 'class_list')}
+                                    className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-start gap-2.5 cursor-pointer"
+                                  >
+                                    <FileSpreadsheet className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-semibold text-slate-900">
+                                        Export Class List (.CSV)
+                                      </div>
+                                      <div className="text-[11px] text-slate-500 leading-snug">
+                                        Semestral class list format
+                                      </div>
+                                    </div>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => void handleExport(sem.semester_id, 'matrix')}
+                                    className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-start gap-2.5 cursor-pointer"
+                                  >
+                                    <Table2 className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-semibold text-slate-900">
+                                        Export Schedule Matrix (.XLSX)
+                                      </div>
+                                      <div className="text-[11px] text-slate-500 leading-snug">
+                                        Formatted multi-sheet Excel grid
+                                      </div>
+                                    </div>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                             <button
                               type="button"
                               onClick={() => onSelectAndOpen(sem.semester_id)}

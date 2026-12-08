@@ -6,36 +6,42 @@
  * FastAPI server (default http://localhost:8000) is not running locally.
  */
 
-import type {
-  ConflictItem,
-  CsvImportResponse,
-  DayPattern,
-  GenerateScheduleResponse,
-  Instructor,
-  InstructorLoadSummary,
-  MergeReason,
-  Room,
-  ScheduleBlock,
-  ScheduleFilters,
-  ScheduleListResponse,
-  ScheduleMutationResponse,
-  ScheduleSaveResponse,
-  ScheduleValidateResponse,
-  SectionOffering,
-  Semester,
-  Subject,
-  TrashMoveResponse,
-  TrashRestoreResponse,
-  TrashedSchedule,
+import {
+  SUBJECT_AREAS,
+  inferSubjectArea,
+  type ConflictItem,
+  type CsvImportResponse,
+  type DayPattern,
+  type ExportView,
+  type GenerateScheduleResponse,
+  type Instructor,
+  type InstructorLoadSummary,
+  type MergeReason,
+  type Room,
+  type ScheduleBlock,
+  type ScheduleFilters,
+  type ScheduleListResponse,
+  type ScheduleMutationResponse,
+  type ScheduleSaveResponse,
+  type ScheduleValidateResponse,
+  type SectionOffering,
+  type Semester,
+  type Subject,
+  type SubjectArea,
+  type TrashMoveResponse,
+  type TrashRestoreResponse,
+  type TrashedSchedule,
 } from '../types/aices';
 import {
   MAX_SLOT,
   MIN_SLOT,
   getDurationSlots,
   getValidDaysForHours,
+  overlapsLunch,
   slotToTimeStr,
   timeStrToSlot,
 } from '../utils/slots';
+import { buildScheduleMatrixXlsx } from '../utils/xlsxMatrix';
 
 const DEFAULT_SEMESTER_ID = 'AY2026-2027-2ND';
 
@@ -62,57 +68,82 @@ function seedRooms(): Room[] {
   ];
 }
 
+function makeSeedSubject(
+  subject_code: string,
+  subject_name: string,
+  lec_units: number,
+  lab_units: number,
+  total_units: number,
+  weekly_hours: 2 | 3 | 5,
+  requires_lab: boolean,
+  is_pe_or_gym = false,
+  mergeable_equivalents: string[] = []
+): Subject {
+  return {
+    subject_code,
+    subject_name,
+    subject_area: inferSubjectArea(subject_code, subject_name),
+    lec_units,
+    lab_units,
+    total_units,
+    weekly_hours,
+    requires_lab,
+    is_pe_or_gym,
+    mergeable_equivalents,
+  };
+}
+
 function seedSubjects(): Subject[] {
   return [
-    { subject_code: 'MTH200_BC', subject_name: 'Calculus with Analytic Geometry', program: 'BSCS', lec_units: 0, lab_units: 0, total_units: 0, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'MTH100_BC', subject_name: 'Advanced Algebra', program: 'BOTH', lec_units: 0, lab_units: 0, total_units: 0, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM111N', subject_name: 'Fundamentals of Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM121N', subject_name: 'Intermediate Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT121N'] },
-    { subject_code: 'CSM122N', subject_name: 'Computer Graphics Design', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM123N', subject_name: 'Information Management 1', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT123N'] },
-    { subject_code: 'CSM221N', subject_name: 'Object-Oriented Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT221N'] },
-    { subject_code: 'CSM223N', subject_name: 'Applications Development and Emerging Technologies', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT223N'] },
-    { subject_code: 'CSP001E', subject_name: 'Graphics and Visual Computing', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'MTH226M', subject_name: 'Discrete Structure 1', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['MTH226N'] },
-    { subject_code: 'CSM321N', subject_name: 'Automata Theory and Formal Languages', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM323N', subject_name: 'Software Engineering', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM324N', subject_name: 'Networks and Communication 2', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT324N'] },
-    { subject_code: 'CSM325N', subject_name: 'Social Issues and Professional Practice', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM328N', subject_name: 'Algorithms and Complexity', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'MTH327N', subject_name: 'Differential Equations', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'CSM427M', subject_name: 'Thesis Writing 2', program: 'BSCS', lec_units: 3, lab_units: 3, total_units: 6, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT121N', subject_name: 'Computer Programming 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM121N'] },
-    { subject_code: 'ICT122N', subject_name: 'Introduction to Multimedia', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT123N', subject_name: 'Information Management 1', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM123N'] },
-    { subject_code: 'ICT214N', subject_name: 'Computer Architecture', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT221N', subject_name: 'Object-Oriented Programming', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM221N'] },
-    { subject_code: 'ICT222N', subject_name: 'Web Systems and Technologies 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT223N', subject_name: 'Application Development and Emerging Technologies', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM223N'] },
-    { subject_code: 'ICT227N', subject_name: 'Technical Writing for IT', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['GED109'] },
-    { subject_code: 'MTH226N', subject_name: 'Discrete Mathematics', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['MTH226M'] },
-    { subject_code: 'ICT102E', subject_name: 'Introduction to Game Development', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT321N', subject_name: 'Network Administration and Maintenance 1', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT323N', subject_name: 'Information Assurance and Security', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT324N', subject_name: 'Computer Networking 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM324N'] },
-    { subject_code: 'ICT424N', subject_name: 'Computer Networking 4', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'ICT427N', subject_name: 'Capstone Project 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'PHY124N', subject_name: 'Physics for ICT', program: 'BOTH', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'MTH326N', subject_name: 'Probability and Statistics', program: 'BOTH', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'REL102N', subject_name: 'Christology', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'REL104N', subject_name: 'Christian Morality and the Social Teachings of the Church', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'FIL102N', subject_name: 'Mga Natatanging Diskurso sa Wika at Panitikan', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GED105', subject_name: 'Readings in Philippine History', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GED106', subject_name: 'Ethics', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GED107', subject_name: 'Art Appreciation', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GED108', subject_name: 'The Contemporary World', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GED109', subject_name: 'Technical Report Writing', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['ICT227N'] },
-    { subject_code: 'GEE101', subject_name: 'Great Books', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GEE102', subject_name: 'Environmental Science', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'GEE103', subject_name: 'Gender and Society', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
-    { subject_code: 'NST102N', subject_name: 'National Service Training Program 2', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['NST102'] },
-    { subject_code: 'NST102', subject_name: 'National Service Training Program 2', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['NST102N'] },
-    { subject_code: 'PAF102', subject_name: 'PATHFit 2 - Exercise-based Fitness Activities', program: 'GED', lec_units: 2, lab_units: 0, total_units: 2, weekly_hours: 2, requires_lab: false, is_pe_or_gym: true, mergeable_equivalents: [] },
-    { subject_code: 'PAF104', subject_name: 'PATHFit 4: Sports - Basketball/Volleyball', program: 'GED', lec_units: 2, lab_units: 0, total_units: 2, weekly_hours: 2, requires_lab: false, is_pe_or_gym: true, mergeable_equivalents: [] },
+    makeSeedSubject('MTH200_BC', 'Calculus with Analytic Geometry', 0, 0, 0, 3, false),
+    makeSeedSubject('MTH100_BC', 'Advanced Algebra', 0, 0, 0, 3, false),
+    makeSeedSubject('CSM111N', 'Fundamentals of Programming', 2, 1, 3, 5, true),
+    makeSeedSubject('CSM121N', 'Intermediate Programming', 2, 1, 3, 5, true, false, ['ICT121N']),
+    makeSeedSubject('CSM122N', 'Computer Graphics Design', 2, 1, 3, 5, true),
+    makeSeedSubject('CSM123N', 'Information Management 1', 2, 1, 3, 5, true, false, ['ICT123N']),
+    makeSeedSubject('CSM221N', 'Object-Oriented Programming', 2, 1, 3, 5, true, false, ['ICT221N']),
+    makeSeedSubject('CSM223N', 'Applications Development and Emerging Technologies', 2, 1, 3, 5, true, false, ['ICT223N']),
+    makeSeedSubject('CSP001E', 'Graphics and Visual Computing', 2, 1, 3, 5, true),
+    makeSeedSubject('MTH226M', 'Discrete Structure 1', 3, 0, 3, 3, false, false, ['MTH226N']),
+    makeSeedSubject('CSM321N', 'Automata Theory and Formal Languages', 3, 0, 3, 3, false),
+    makeSeedSubject('CSM323N', 'Software Engineering', 2, 1, 3, 5, true),
+    makeSeedSubject('CSM324N', 'Networks and Communication 2', 2, 1, 3, 5, true, false, ['ICT324N']),
+    makeSeedSubject('CSM325N', 'Social Issues and Professional Practice', 3, 0, 3, 3, false),
+    makeSeedSubject('CSM328N', 'Algorithms and Complexity', 3, 0, 3, 3, false),
+    makeSeedSubject('MTH327N', 'Differential Equations', 3, 0, 3, 3, false),
+    makeSeedSubject('CSM427M', 'Thesis Writing 2', 3, 3, 6, 5, true),
+    makeSeedSubject('ICT121N', 'Computer Programming 2', 2, 1, 3, 5, true, false, ['CSM121N']),
+    makeSeedSubject('ICT122N', 'Introduction to Multimedia', 2, 1, 3, 5, true),
+    makeSeedSubject('ICT123N', 'Information Management 1', 2, 1, 3, 5, true, false, ['CSM123N']),
+    makeSeedSubject('ICT214N', 'Computer Architecture', 3, 0, 3, 3, false),
+    makeSeedSubject('ICT221N', 'Object-Oriented Programming', 2, 1, 3, 5, true, false, ['CSM221N']),
+    makeSeedSubject('ICT222N', 'Web Systems and Technologies 2', 2, 1, 3, 5, true),
+    makeSeedSubject('ICT223N', 'Application Development and Emerging Technologies', 2, 1, 3, 5, true, false, ['CSM223N']),
+    makeSeedSubject('ICT227N', 'Technical Writing for IT', 3, 0, 3, 3, false, false, ['GED109']),
+    makeSeedSubject('MTH226N', 'Discrete Mathematics', 3, 0, 3, 3, false, false, ['MTH226M']),
+    makeSeedSubject('ICT102E', 'Introduction to Game Development', 2, 1, 3, 5, true),
+    makeSeedSubject('ICT321N', 'Network Administration and Maintenance 1', 2, 1, 3, 5, true),
+    makeSeedSubject('ICT323N', 'Information Assurance and Security', 3, 0, 3, 3, false),
+    makeSeedSubject('ICT324N', 'Computer Networking 2', 2, 1, 3, 5, true, false, ['CSM324N']),
+    makeSeedSubject('ICT424N', 'Computer Networking 4', 2, 1, 3, 5, true),
+    makeSeedSubject('ICT427N', 'Capstone Project 2', 2, 1, 3, 5, true),
+    makeSeedSubject('PHY124N', 'Physics for ICT', 3, 0, 3, 3, false),
+    makeSeedSubject('MTH326N', 'Probability and Statistics', 3, 0, 3, 3, false),
+    makeSeedSubject('REL102N', 'Christology', 3, 0, 3, 3, false),
+    makeSeedSubject('REL104N', 'Christian Morality and the Social Teachings of the Church', 3, 0, 3, 3, false),
+    makeSeedSubject('FIL102N', 'Mga Natatanging Diskurso sa Wika at Panitikan', 3, 0, 3, 3, false),
+    makeSeedSubject('GED105', 'Readings in Philippine History', 3, 0, 3, 3, false),
+    makeSeedSubject('GED106', 'Ethics', 3, 0, 3, 3, false),
+    makeSeedSubject('GED107', 'Art Appreciation', 3, 0, 3, 3, false),
+    makeSeedSubject('GED108', 'The Contemporary World', 3, 0, 3, 3, false),
+    makeSeedSubject('GED109', 'Technical Report Writing', 3, 0, 3, 3, false, false, ['ICT227N']),
+    makeSeedSubject('GEE101', 'Great Books', 3, 0, 3, 3, false),
+    makeSeedSubject('GEE102', 'Environmental Science', 3, 0, 3, 3, false),
+    makeSeedSubject('GEE103', 'Gender and Society', 3, 0, 3, 3, false),
+    makeSeedSubject('NST102N', 'National Service Training Program 2', 3, 0, 3, 3, false, false, ['NST102']),
+    makeSeedSubject('NST102', 'National Service Training Program 2', 3, 0, 3, 3, false, false, ['NST102N']),
+    makeSeedSubject('PAF102', 'PATHFit 2 - Exercise-based Fitness Activities', 2, 0, 2, 2, false, true),
+    makeSeedSubject('PAF104', 'PATHFit 4: Sports - Basketball/Volleyball', 2, 0, 2, 2, false, true),
   ];
 }
 
@@ -464,6 +495,16 @@ function validateScheduleLocal(
       });
     }
 
+    if (blk.end_slot > blk.start_slot && overlapsLunch(blk.start_slot, blk.end_slot)) {
+      conflicts.push({
+        conflict_id: `CONF-LUNCH-${blk.block_id}`,
+        type: 'LUNCH_BREAK_VIOLATION',
+        severity: 'CRITICAL',
+        affected_block_ids: [blk.block_id],
+        message: 'Schedule overlaps the fixed 12:00 PM – 01:00 PM lunch break.',
+      });
+    }
+
     if (subjObjs.length > 0) {
       const hrs = Math.max(...subjObjs.map((s) => s.weekly_hours));
       const expected = getDurationSlots(blk.day_pattern, hrs);
@@ -658,6 +699,7 @@ function findPlacement(
 
   const canPlace = (day: DayPattern, start: number, end: number, roomCode: string, ins: Instructor): boolean => {
     if (start < MIN_SLOT || end > MAX_SLOT) return false;
+    if (overlapsLunch(start, end)) return false;
     if (!ins.available_days.includes(day)) return false;
     if (!insWindowAllows(ins, day, start, end)) return false;
 
@@ -1641,8 +1683,6 @@ class FallbackStore {
       '4': 4,
     };
 
-    const GED_PREFIXES = ['GED', 'GEE', 'REL', 'FIL', 'NST', 'PAF'];
-
     const cleanedText = csvText.replace(/^\uFEFF/, '');
     const lines = cleanedText
       .split(/\r?\n/)
@@ -1725,19 +1765,14 @@ class FallbackStore {
 
         const existingSubjIdx = this.subjects.findIndex((s) => s.subject_code.toUpperCase() === subj);
         const prevSubj = existingSubjIdx >= 0 ? this.subjects[existingSubjIdx] : null;
-        let subjProgram: Subject['program'];
-        if (prevSubj) {
-          subjProgram =
-            (prevSubj.program === 'BSCS' || prevSubj.program === 'BSIT') && prevSubj.program !== prog
-              ? 'BOTH'
-              : prevSubj.program;
-        } else {
-          subjProgram = GED_PREFIXES.some((p) => subj.startsWith(p)) ? 'GED' : prog;
-        }
+        const subjArea: SubjectArea =
+          prevSubj && SUBJECT_AREAS.includes(prevSubj.subject_area)
+            ? prevSubj.subject_area
+            : inferSubjectArea(subj, description);
         const subjRec: Subject = {
           subject_code: subj,
           subject_name: description,
-          program: subjProgram,
+          subject_area: subjArea,
           lec_units: lec,
           lab_units: lab,
           total_units: units,
@@ -1792,60 +1827,249 @@ class FallbackStore {
     };
   }
 
-  exportCsvText(semesterId: string): string {
-    const semBlocks = this.blocks
-      .filter((b) => b.semester_id === semesterId)
-      .sort((a, b) => a.day_pattern.localeCompare(b.day_pattern) || a.start_slot - b.start_slot);
-    const insMap = new Map(this.instructors.map((i) => [i.instructor_id, i.name]));
-    const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s.subject_name]));
-
-    const esc = (v: string | number) => {
-      let str = String(v ?? '');
-      if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
-      return `"${str.replace(/"/g, '""')}"`;
+  exportCsvText(
+    semesterId: string,
+    view: ExportView = 'class_list',
+    dayPattern = 'ALL'
+  ): string {
+    const DAY_DISPLAY: Record<string, string> = {
+      MTH: 'M/TH',
+      TF: 'T/F',
+      W: 'W',
+      S: 'S',
+    };
+    const DAY_ORDER: Record<string, number> = { MTH: 0, TF: 1, W: 2, S: 3 };
+    const SEMESTER_FULL: Record<string, string> = {
+      '1st Sem': 'First Semester',
+      '2nd Sem': 'Second Semester',
+      Summer: 'Summer',
     };
 
-    const header = [
-      'Block ID',
-      'Subject Code(s)',
-      'Subject Title(s)',
-      'Section(s)',
-      'Enrollees',
-      'Day Pattern',
-      'Start Time',
-      'End Time',
-      'Room',
-      'Instructor ID',
-      'Instructor Name',
-      'Locked',
-      'Merged',
-      'Merge Reason',
-      'Source',
-      'Extra Load',
-    ].join(',');
+    const formatDayDisplay = (dp: string) => DAY_DISPLAY[dp.toUpperCase()] ?? dp.toUpperCase();
+    const slotToCompactTime = (slot: number): string => {
+      const totalMins = 7 * 60 + slot * 30;
+      const h24 = Math.floor(totalMins / 60);
+      const min = totalMins % 60;
+      const ampm = h24 < 12 ? 'AM' : 'PM';
+      const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+      return `${h12}:${String(min).padStart(2, '0')}${ampm}`;
+    };
 
-    const rows = semBlocks.map((b) =>
-      [
-        esc(b.block_id),
-        esc(b.subject_codes.join(' / ')),
-        esc(b.subject_codes.map((c) => subjMap.get(c) ?? c).join(' / ')),
-        esc(b.section_codes.join(', ')),
-        b.combined_enrollee_size ?? '',
-        esc(b.day_pattern),
-        esc(b.start_time),
-        esc(b.end_time),
-        esc(b.room_code),
-        esc(b.instructor_id),
-        esc(insMap.get(b.instructor_id) ?? b.instructor_id),
-        b.is_locked ? 'Yes' : 'No',
-        b.is_merged ? 'Yes' : 'No',
-        esc(b.merge_reason ?? ''),
-        esc(b.source),
-        b.is_extra_load ? 'Yes' : 'No',
-      ].join(',')
+    const csvCell = (val: string | number | null | undefined): string => {
+      let str = String(val ?? '');
+      if (str && /^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    };
+    const csvRow = (cells: Array<string | number | null | undefined>) =>
+      cells.map(csvCell).join(',');
+
+    const semDoc = this.semesters.find((s) => s.semester_id === semesterId);
+    const termFull = semDoc ? SEMESTER_FULL[semDoc.semester] ?? semDoc.semester : 'Semester';
+    const semBanner = semDoc ? `${termFull} SY ${semDoc.academic_year}` : semesterId;
+
+    const semBlocks = this.blocks
+      .filter((b) => b.semester_id === semesterId)
+      .sort(
+        (a, b) =>
+          a.day_pattern.localeCompare(b.day_pattern) ||
+          a.start_slot - b.start_slot ||
+          a.room_code.localeCompare(b.room_code)
+      );
+    const insMap = new Map(this.instructors.map((i) => [i.instructor_id, i.name]));
+    const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+    const offMap = new Map(
+      this.offerings
+        .filter((o) => o.semester_id === semesterId)
+        .map((o) => [o.offering_id, o])
     );
 
-    return [header, ...rows].join('\n');
+    const lines: string[] = [];
+
+    if (view === 'class_list') {
+      lines.push(csvRow(['COLUMBAN COLLEGE']));
+      lines.push(csvRow(['No. 1, 1st St., New Asinan, Olongapo City 2200, Philippines']));
+      lines.push('');
+      lines.push(csvRow(['Class List']));
+      lines.push(csvRow([semBanner]));
+      lines.push('');
+      lines.push(
+        csvRow([
+          '#',
+          'Section',
+          'Subject Code',
+          'Description',
+          'Subject Area',
+          'Total Enrolled',
+          'Schedule',
+          'Professor',
+        ])
+      );
+
+      interface ClassListRow {
+        section: string;
+        subjectCode: string;
+        description: string;
+        subjectArea: string;
+        totalEnrolled: string;
+        schedule: string;
+        professor: string;
+      }
+
+      const expanded: ClassListRow[] = [];
+      for (const blk of semBlocks) {
+        const dayDisp = formatDayDisplay(blk.day_pattern);
+        const schedule = `${dayDisp} | ${slotToCompactTime(blk.start_slot)}-${slotToCompactTime(
+          blk.end_slot
+        )} | Room#${blk.room_code}`;
+        const professor = insMap.get(blk.instructor_id) ?? blk.instructor_id;
+
+        const matchedOfferings = blk.offering_ids
+          .map((oid) => offMap.get(oid))
+          .filter((o): o is SectionOffering => Boolean(o));
+
+        if (matchedOfferings.length > 0) {
+          for (const off of matchedOfferings) {
+            const code = off.subject_code.toUpperCase();
+            const subj = subjMap.get(code);
+            const desc = subj?.subject_name ?? code;
+            const area = subj?.subject_area ?? inferSubjectArea(code, desc);
+            expanded.push({
+              section: off.section_code,
+              subjectCode: code,
+              description: desc,
+              subjectArea: area,
+              totalEnrolled: off.enrollee_size != null ? String(off.enrollee_size) : '_',
+              schedule,
+              professor,
+            });
+          }
+        } else {
+          const secCodes = blk.section_codes.length > 0 ? blk.section_codes : [''];
+          const subjCodes = blk.subject_codes.map((c) => c.toUpperCase());
+          const pairs: Array<[string, string]> =
+            secCodes.length === subjCodes.length
+              ? secCodes.map((s, i) => [s, subjCodes[i]])
+              : secCodes.map((s) => [s, subjCodes[0] ?? '']);
+          for (const [sec, code] of pairs) {
+            const subj = subjMap.get(code);
+            const desc = subj?.subject_name ?? code;
+            const area = subj?.subject_area ?? inferSubjectArea(code, desc);
+            expanded.push({
+              section: sec,
+              subjectCode: code,
+              description: desc,
+              subjectArea: area,
+              totalEnrolled:
+                pairs.length === 1 && blk.combined_enrollee_size != null
+                  ? String(blk.combined_enrollee_size)
+                  : '_',
+              schedule,
+              professor,
+            });
+          }
+        }
+      }
+
+      expanded.sort(
+        (a, b) =>
+          a.section.toUpperCase().localeCompare(b.section.toUpperCase()) ||
+          a.subjectCode.toUpperCase().localeCompare(b.subjectCode.toUpperCase())
+      );
+
+      expanded.forEach((row, idx) => {
+        lines.push(
+          csvRow([
+            idx + 1,
+            row.section,
+            row.subjectCode,
+            row.description,
+            row.subjectArea,
+            row.totalEnrolled,
+            row.schedule,
+            row.professor,
+          ])
+        );
+      });
+    } else {
+      const dayFilter = (dayPattern || 'ALL').trim().toUpperCase();
+      const filteredBlocks =
+        dayFilter === 'ALL'
+          ? semBlocks
+          : semBlocks.filter((b) => b.day_pattern.toUpperCase() === dayFilter);
+
+      const roomSet = new Set(this.rooms.map((r) => r.room_code.toUpperCase()));
+      filteredBlocks.forEach((b) => roomSet.add(b.room_code.toUpperCase()));
+      const sortedRooms = Array.from(roomSet).sort((a, b) => a.localeCompare(b));
+
+      const dayFilterLabel =
+        dayFilter === 'ALL'
+          ? 'All Day Patterns'
+          : `Day Pattern: ${dayFilter} (${formatDayDisplay(dayFilter)})`;
+
+      lines.push(csvRow(['COLUMBAN COLLEGE']));
+      lines.push(csvRow(['Class Schedule Matrix']));
+      lines.push(csvRow([semBanner]));
+      lines.push(csvRow([dayFilterLabel]));
+      lines.push('');
+      lines.push(csvRow(['Time Slot', ...sortedRooms]));
+
+      const blocksByRoom = new Map<string, ScheduleBlock[]>();
+      sortedRooms.forEach((rc) => blocksByRoom.set(rc, []));
+      filteredBlocks.forEach((b) => {
+        const list = blocksByRoom.get(b.room_code.toUpperCase());
+        if (list) list.push(b);
+      });
+
+      for (let slot = MIN_SLOT; slot < MAX_SLOT; slot += 1) {
+        const timeLabel = `${slotToTimeStr(slot)} - ${slotToTimeStr(slot + 1)}`;
+        const rowCells: string[] = [timeLabel];
+        for (const rc of sortedRooms) {
+          const occupying = (blocksByRoom.get(rc) ?? []).filter(
+            (b) => b.start_slot <= slot && slot < b.end_slot
+          );
+          if (occupying.length === 0) {
+            rowCells.push('');
+            continue;
+          }
+          occupying.sort(
+            (a, b) =>
+              (DAY_ORDER[a.day_pattern.toUpperCase()] ?? 99) -
+                (DAY_ORDER[b.day_pattern.toUpperCase()] ?? 99) ||
+              a.start_slot - b.start_slot
+          );
+          const entries = occupying.map((b) => {
+            const dayDisp = formatDayDisplay(b.day_pattern);
+            const subjStr = b.subject_codes.join(' / ');
+            const secStr = b.section_codes.join(', ');
+            const insName = insMap.get(b.instructor_id) ?? b.instructor_id;
+            return `[${dayDisp}] ${subjStr} (${secStr}) \u2014 ${insName}`;
+          });
+          rowCells.push(entries.join(' ; '));
+        }
+        lines.push(csvRow(rowCells));
+      }
+    }
+
+    return `\uFEFF${lines.join('\r\n')}\r\n`;
+  }
+
+  exportScheduleMatrixXlsx(semesterId: string, dayPattern = 'ALL'): Uint8Array {
+    const semDoc = this.semesters.find((s) => s.semester_id === semesterId) ?? null;
+    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId);
+    return buildScheduleMatrixXlsx({
+      semesterDoc: semDoc,
+      semesterId,
+      blocks: semBlocks,
+      rooms: this.rooms,
+      instructors: this.instructors,
+      subjects: this.subjects,
+      dayPattern,
+    });
   }
 }
 

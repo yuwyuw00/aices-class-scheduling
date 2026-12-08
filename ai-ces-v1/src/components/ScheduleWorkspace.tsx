@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
+  FileSpreadsheet,
   GitMerge,
   Lock,
   Plus,
@@ -14,19 +16,28 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Table2,
   Undo2,
   Wrench,
 } from 'lucide-react';
 import type {
   ConflictItem,
   DayPattern,
+  ExportView,
   Instructor,
   Room,
   RoomType,
   ScheduleBlock,
   Subject,
 } from '../types/aices';
-import { DAY_PATTERNS, DAY_PATTERN_LABELS, MAX_SLOT, slotToTimeStr } from '../utils/slots';
+import {
+  DAY_PATTERNS,
+  DAY_PATTERN_LABELS,
+  LUNCH_END_SLOT,
+  LUNCH_START_SLOT,
+  MAX_SLOT,
+  slotToTimeStr,
+} from '../utils/slots';
 
 interface ScheduleWorkspaceProps {
   blocks: ScheduleBlock[];
@@ -54,6 +65,7 @@ interface ScheduleWorkspaceProps {
   onRedo: () => void;
   onDiscard: () => void;
   onRequestSave: () => void;
+  onExportCsv: (view: ExportView, dayPattern?: string) => Promise<void>;
 }
 
 const SLOT_ROW_HEIGHT = 34; // px per 30-min slot (28 slots = 952px vertical canvas)
@@ -84,6 +96,7 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
   onRedo,
   onDiscard,
   onRequestSave,
+  onExportCsv,
 }) => {
   const [programFilter, setProgramFilter] = useState<'ALL' | 'BSCS' | 'BSIT'>('ALL');
   const [yearFilter, setYearFilter] = useState<string>('ALL');
@@ -93,6 +106,37 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [simulating, setSimulating] = useState(false);
   const [warningsExpanded, setWarningsExpanded] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportingView, setExportingView] = useState<ExportView | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [exportMenuOpen]);
+
+  const handleTriggerExport = async (view: ExportView) => {
+    setExportMenuOpen(false);
+    setExportingView(view);
+    try {
+      await onExportCsv(view, view === 'matrix' ? selectedDay : 'ALL');
+    } finally {
+      setExportingView(null);
+    }
+  };
 
   const instructorsById = useMemo(
     () => new Map(instructors.map((i) => [i.instructor_id, i])),
@@ -531,6 +575,66 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
 
           {/* Primary Workspace Actions */}
           <div className="flex items-center gap-2">
+            {/* Export Dropdown Menu */}
+            <div className="relative" ref={exportMenuRef}>
+              <button
+                type="button"
+                disabled={exportingView !== null || blocks.length === 0}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-teal-700" />
+                <span>{exportingView ? 'Exporting...' : 'Export'}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-lg shadow-lg py-1.5 z-30"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleTriggerExport('class_list')}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 flex items-start gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900">
+                        Export Class List (.CSV)
+                      </div>
+                      <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                        Columban College semestral class list with expanded merged sections
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleTriggerExport('matrix')}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 flex items-start gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <Table2 className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900">
+                        Export Schedule Matrix (.XLSX)
+                      </div>
+                      <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                        Formatted multi-sheet Excel grid (
+                        {selectedDay === 'ALL'
+                          ? 'All Days'
+                          : `${selectedDay} · ${DAY_PATTERN_LABELS[selectedDay]}`}
+                        )
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() =>
@@ -678,21 +782,42 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
               <div className="flex relative" style={{ height: `${MAX_SLOT * SLOT_ROW_HEIGHT}px` }}>
                 {/* Left Time Axis */}
                 <div className="w-[104px] shrink-0 border-r border-slate-200 bg-slate-50/50 relative">
-                  {Array.from({ length: MAX_SLOT }, (_, slot) => (
-                    <div
-                      key={slot}
-                      style={{ height: `${SLOT_ROW_HEIGHT}px` }}
-                      className={`px-3 flex items-start pt-1 text-[11px] font-mono tabular-nums border-b ${
-                        slot % 2 === 0
-                          ? 'border-slate-200 text-slate-700 font-medium'
-                          : slot === MAX_SLOT - 1
-                            ? 'border-slate-200 text-slate-400'
-                            : 'border-slate-100 text-slate-400'
-                      }`}
-                    >
-                      {slotToTimeStr(slot)}
-                    </div>
-                  ))}
+                  {Array.from({ length: MAX_SLOT }, (_, slot) => {
+                    const isLunchSlot = slot >= LUNCH_START_SLOT && slot < LUNCH_END_SLOT;
+                    return (
+                      <div
+                        key={slot}
+                        style={{ height: `${SLOT_ROW_HEIGHT}px` }}
+                        className={`px-3 flex items-start pt-1 text-[11px] font-mono tabular-nums border-b ${
+                          isLunchSlot
+                            ? 'bg-slate-100/95 border-slate-200 text-slate-500 font-semibold'
+                            : slot % 2 === 0
+                              ? 'border-slate-200 text-slate-700 font-medium'
+                              : slot === MAX_SLOT - 1
+                                ? 'border-slate-200 text-slate-400'
+                                : 'border-slate-100 text-slate-400'
+                        }`}
+                      >
+                        {slotToTimeStr(slot)}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Fixed Lunch Break Shaded Band (12:00 PM – 01:00 PM, slots 10–11) */}
+                <div
+                  aria-label="Fixed lunch break from 12:00 PM to 1:00 PM"
+                  style={{
+                    top: `${LUNCH_START_SLOT * SLOT_ROW_HEIGHT}px`,
+                    height: `${(LUNCH_END_SLOT - LUNCH_START_SLOT) * SLOT_ROW_HEIGHT}px`,
+                    left: '104px',
+                    right: '0px',
+                  }}
+                  className="pointer-events-none absolute z-[5] bg-slate-100/85 border-y border-slate-300/90 flex items-center"
+                >
+                  <div className="sticky left-[120px] px-4 py-1 rounded bg-white/90 border border-slate-300 text-[11px] font-mono font-semibold tracking-wider uppercase text-slate-600 shadow-2xs whitespace-nowrap">
+                    LUNCH BREAK • 12:00 PM – 1:00 PM
+                  </div>
                 </div>
 
                 {/* Room Columns */}
@@ -703,27 +828,39 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
                       key={room.room_code}
                       className="w-[168px] shrink-0 border-r border-slate-200 last:border-r-0 relative"
                     >
-                      {/* Background Clickable Empty Slots */}
-                      {Array.from({ length: MAX_SLOT }, (_, slot) => (
-                        <button
-                          key={slot}
-                          type="button"
-                          aria-label={`Create block in ${room.room_code} at ${slotToTimeStr(slot)}`}
-                          onClick={() =>
-                            onOpenCreateBlock({
-                              room_code: room.room_code,
-                              day_pattern: selectedDay,
-                              start_slot: slot,
-                            })
-                          }
-                          style={{ height: `${SLOT_ROW_HEIGHT}px` }}
-                          className={`block w-full border-b text-left hover:bg-teal-50/40 transition-colors cursor-pointer ${
-                            slot % 2 === 0 || slot === MAX_SLOT - 1
-                              ? 'border-slate-200'
-                              : 'border-slate-100'
-                          }`}
-                        />
-                      ))}
+                      {/* Background Clickable Empty Slots (Lunch Break Blocked) */}
+                      {Array.from({ length: MAX_SLOT }, (_, slot) => {
+                        const isLunchSlot = slot >= LUNCH_START_SLOT && slot < LUNCH_END_SLOT;
+                        if (isLunchSlot) {
+                          return (
+                            <div
+                              key={slot}
+                              style={{ height: `${SLOT_ROW_HEIGHT}px` }}
+                              className="w-full border-b border-slate-200 bg-slate-100/60"
+                            />
+                          );
+                        }
+                        return (
+                          <button
+                            key={slot}
+                            type="button"
+                            aria-label={`Create block in ${room.room_code} at ${slotToTimeStr(slot)}`}
+                            onClick={() =>
+                              onOpenCreateBlock({
+                                room_code: room.room_code,
+                                day_pattern: selectedDay,
+                                start_slot: slot,
+                              })
+                            }
+                            style={{ height: `${SLOT_ROW_HEIGHT}px` }}
+                            className={`block w-full border-b text-left hover:bg-teal-50/40 transition-colors cursor-pointer ${
+                              slot % 2 === 0 || slot === MAX_SLOT - 1
+                                ? 'border-slate-200'
+                                : 'border-slate-100'
+                            }`}
+                          />
+                        );
+                      })}
 
                       {/* Positioned Schedule Blocks */}
                       {roomBlocks.map((blk) => {

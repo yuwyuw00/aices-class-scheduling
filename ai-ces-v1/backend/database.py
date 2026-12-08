@@ -57,7 +57,7 @@ class DatabaseManager:
         await self.db["subjects"].create_indexes(
             [
                 IndexModel([("subject_code", ASCENDING)], unique=True),
-                IndexModel([("program", ASCENDING)]),
+                IndexModel([("subject_area", ASCENDING)]),
             ]
         )
 

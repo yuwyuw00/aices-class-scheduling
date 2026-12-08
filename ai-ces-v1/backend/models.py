@@ -24,6 +24,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 EmploymentType = Literal["Full-Time", "Part-Time"]
 DayPattern = Literal["MTH", "TF", "W", "S"]
 ProgramType = Literal["BSCS", "BSIT", "BOTH", "GED"]
+SubjectArea = Literal[
+    "College of Arts, Sciences, and Education",
+    "College of Computer Studies",
+    "Physical Education",
+    "CMT/NSTP",
+]
 OfferingProgram = Literal["BSCS", "BSIT"]
 RoomType = Literal["Lecture", "Laboratory", "Gymnasium", "Special"]
 SemesterTerm = Literal["1st Sem", "2nd Sem", "Summer"]
@@ -32,12 +38,20 @@ MergeReason = Literal["PATHFIT_SHARED", "LOW_ENROLLMENT_MERGE"]
 BlockSource = Literal["AI_GENERATED", "LOCKED", "MANUAL_OVERRIDE", "AI_OPTIMIZED"]
 ConflictSeverity = Literal["CRITICAL", "HIGH", "WARNING"]
 
+SUBJECT_AREAS: tuple[SubjectArea, ...] = (
+    "College of Arts, Sciences, and Education",
+    "College of Computer Studies",
+    "Physical Education",
+    "CMT/NSTP",
+)
 VALID_DAY_PATTERNS: tuple[DayPattern, ...] = ("MTH", "TF", "W", "S")
 PAIRED_DAYS: set[str] = {"MTH", "TF"}
 SINGLE_DAYS: set[str] = {"W", "S"}
 
 MIN_SLOT = 0    # 07:00 AM
 MAX_SLOT = 28   # 09:00 PM (exclusive end bound)
+LUNCH_START_SLOT = 10  # 12:00 PM
+LUNCH_END_SLOT = 12    # 01:00 PM
 BASE_MINUTES = 7 * 60  # 07:00 in minutes from midnight
 SLOT_MINUTES = 30
 
@@ -58,6 +72,11 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def overlaps_lunch(start_slot: int, end_slot: int) -> bool:
+    """Return True if [start_slot, end_slot) overlaps the fixed 12:00 PM–01:00 PM lunch break (slots 10..12)."""
+    return start_slot < LUNCH_END_SLOT and end_slot > LUNCH_START_SLOT
+
+
 def slot_to_time_str(slot: int) -> str:
     """Convert half-hour slot index (0..28) to 'hh:mm AM/PM'."""
     if slot < MIN_SLOT or slot > MAX_SLOT:
@@ -71,6 +90,19 @@ def slot_to_time_str(slot: int) -> str:
     return f"{hour12:02d}:{minute:02d} {meridiem}"
 
 
+def slot_to_compact_time_str(slot: int) -> str:
+    """Convert half-hour slot index (0..28) to compact '7:00AM' / '1:30PM' format."""
+    if slot < MIN_SLOT or slot > MAX_SLOT:
+        raise ValueError(f"Slot {slot} is outside valid range [{MIN_SLOT}, {MAX_SLOT}].")
+    total_mins = BASE_MINUTES + slot * SLOT_MINUTES
+    hour24, minute = divmod(total_mins, 60)
+    meridiem = "AM" if hour24 < 12 else "PM"
+    hour12 = hour24 % 12
+    if hour12 == 0:
+        hour12 = 12
+    return f"{hour12}:{minute:02d}{meridiem}"
+
+
 def slot_to_24h_str(slot: int) -> str:
     """Convert half-hour slot index (0..28) to 'HH:MM' 24-hour string."""
     if slot < MIN_SLOT or slot > MAX_SLOT:
@@ -78,6 +110,27 @@ def slot_to_24h_str(slot: int) -> str:
     total_mins = BASE_MINUTES + slot * SLOT_MINUTES
     hour24, minute = divmod(total_mins, 60)
     return f"{hour24:02d}:{minute:02d}"
+
+
+def infer_subject_area(subject_code: str, description: str = "") -> SubjectArea:
+    """
+    Classify a subject into one of Columban College's 4 official Subject Areas
+    based on subject code prefix and optional description.
+    """
+    code = (subject_code or "").strip().upper()
+    desc = (description or "").strip().upper()
+
+    if code.startswith("PAF") or "PATHFIT" in desc or "PHYSICAL EDUCATION" in desc:
+        return "Physical Education"
+    if code.startswith("NST") or "NSTP" in desc or "NATIONAL SERVICE TRAINING" in desc:
+        return "CMT/NSTP"
+    if code.startswith(("CSM", "CSP", "ICT")):
+        return "College of Computer Studies"
+    if code.startswith(("GED", "GEE", "REL", "FIL", "MTH", "PHY")):
+        return "College of Arts, Sciences, and Education"
+    if any(k in desc for k in ("PROGRAMMING", "COMPUTER", "NETWORK", "SOFTWARE", "DATABASE", "CAPSTONE")):
+        return "College of Computer Studies"
+    return "College of Arts, Sciences, and Education"
 
 
 def time_str_to_slot(value: str) -> int:
@@ -238,7 +291,7 @@ class SubjectBase(BaseModel):
 
     subject_code: str = Field(..., min_length=2, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
     subject_name: str = Field(..., min_length=2, max_length=160)
-    program: ProgramType
+    subject_area: SubjectArea
     lec_units: int = Field(..., ge=0, le=6)
     lab_units: int = Field(..., ge=0, le=6)
     total_units: int = Field(..., ge=0, le=12)
@@ -274,7 +327,7 @@ class SubjectUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     subject_name: Optional[str] = Field(default=None, min_length=2, max_length=160)
-    program: Optional[ProgramType] = None
+    subject_area: Optional[SubjectArea] = None
     lec_units: Optional[int] = Field(default=None, ge=0, le=6)
     lab_units: Optional[int] = Field(default=None, ge=0, le=6)
     total_units: Optional[int] = Field(default=None, ge=0, le=12)
@@ -288,6 +341,20 @@ class SubjectResponse(SubjectBase):
     model_config = ConfigDict(extra="ignore")
 
     id: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def backfill_legacy_subject_area(cls, data: object) -> object:
+        if isinstance(data, dict):
+            area = data.get("subject_area")
+            if area not in SUBJECT_AREAS:
+                out = dict(data)
+                out["subject_area"] = infer_subject_area(
+                    str(out.get("subject_code", "")),
+                    str(out.get("subject_name", "")),
+                )
+                return out
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +599,7 @@ class GenerateScheduleRequest(BaseModel):
 
     enable_auto_merge: bool = True
     low_enrollment_threshold: int = Field(default=22, ge=5, le=35)
-    max_time_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+    max_time_seconds: Optional[float] = Field(default=None, ge=1.0, le=120.0)
 
 
 class MergeBlocksRequest(BaseModel):
@@ -552,7 +619,7 @@ class MergeBlocksRequest(BaseModel):
 class AutoResolveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    max_time_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+    max_time_seconds: Optional[float] = Field(default=None, ge=1.0, le=120.0)
     blocks: Optional[list[ScheduleBlockResponse | ScheduleBlockCreate]] = None
 
 

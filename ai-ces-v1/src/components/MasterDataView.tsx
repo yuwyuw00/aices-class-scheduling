@@ -1,17 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import type {
-  DayPattern,
-  EmploymentType,
-  Instructor,
-  InstructorLoadSummary,
-  OfferingProgram,
-  ProgramType,
-  Room,
-  RoomType,
-  SectionOffering,
-  Subject,
-  TimeWindow,
+import {
+  SUBJECT_AREAS,
+  inferSubjectArea,
+  type DayPattern,
+  type EmploymentType,
+  type Instructor,
+  type InstructorLoadSummary,
+  type OfferingProgram,
+  type Room,
+  type RoomType,
+  type SectionOffering,
+  type Subject,
+  type SubjectArea,
+  type TimeWindow,
 } from '../types/aices';
 import {
   ALL_END_SLOTS,
@@ -157,7 +159,8 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
   // Subject form state
   const [subCode, setSubCode] = useState('');
   const [subName, setSubName] = useState('');
-  const [subProg, setSubProg] = useState<ProgramType>('BSCS');
+  const [subArea, setSubArea] = useState<SubjectArea>('College of Computer Studies');
+  const [subAreaManual, setSubAreaManual] = useState(false);
   const [subLec, setSubLec] = useState(2);
   const [subLab, setSubLab] = useState(1);
   const [subHrs, setSubHrs] = useState<2 | 3 | 5>(5);
@@ -204,7 +207,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
           !q ||
           s.subject_code.toLowerCase().includes(q) ||
           s.subject_name.toLowerCase().includes(q) ||
-          s.program.toLowerCase().includes(q)
+          s.subject_area.toLowerCase().includes(q)
       ),
     [subjects, q]
   );
@@ -317,7 +320,8 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
 
     setSubCode('');
     setSubName('');
-    setSubProg('BSCS');
+    setSubArea('College of Computer Studies');
+    setSubAreaManual(false);
     setSubLec(2);
     setSubLab(1);
     setSubHrs(5);
@@ -358,7 +362,8 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
     setEditingKey(subj.subject_code);
     setSubCode(subj.subject_code);
     setSubName(subj.subject_name);
-    setSubProg(subj.program);
+    setSubArea(subj.subject_area);
+    setSubAreaManual(true);
     setSubLec(subj.lec_units);
     setSubLab(subj.lab_units);
     setSubHrs(subj.weekly_hours);
@@ -454,7 +459,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
           .filter(Boolean);
         const payload = {
           subject_name: subName.trim(),
-          program: subProg,
+          subject_area: subArea,
           lec_units: subLec,
           lab_units: effectiveLab,
           total_units: subLec + effectiveLab,
@@ -787,7 +792,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
                   <th className="py-3 px-4">Code</th>
                   <th className="py-3 px-4">Subject Title</th>
-                  <th className="py-3 px-4">Program</th>
+                  <th className="py-3 px-4">Subject Area</th>
                   <th className="py-3 px-4 text-right">Units (Lec/Lab)</th>
                   <th className="py-3 px-4 text-right">Hrs/Wk</th>
                   <th className="py-3 px-4">Facility &amp; Merge Equivalents</th>
@@ -801,7 +806,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                       {s.subject_code}
                     </td>
                     <td className="py-3 px-4 text-slate-800">{s.subject_name}</td>
-                    <td className="py-3 px-4 font-mono text-slate-600">{s.program}</td>
+                    <td className="py-3 px-4 text-slate-700">{s.subject_area}</td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
                       {s.total_units} ({s.lec_units}/{s.lab_units})
                     </td>
@@ -1171,43 +1176,57 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
 
               {activeTab === 'subjects' && subjectSubTab === 'catalog' && (
                 <>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">
-                        Subject Code{' '}
-                        {modalMode === 'edit' && (
-                          <span className="text-slate-400 font-normal">(locked)</span>
-                        )}
-                      </label>
-                      <input
-                        required
-                        disabled={modalMode === 'edit'}
-                        value={subCode}
-                        onChange={(e) => setSubCode(e.target.value)}
-                        placeholder="e.g. CSM412N"
-                        className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Program</label>
-                      <select
-                        value={subProg}
-                        onChange={(e) => setSubProg(e.target.value as ProgramType)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
-                      >
-                        <option value="BSCS">BSCS</option>
-                        <option value="BSIT">BSIT</option>
-                        <option value="BOTH">BOTH</option>
-                        <option value="GED">GED</option>
-                      </select>
-                    </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Subject Code{' '}
+                      {modalMode === 'edit' && (
+                        <span className="text-slate-400 font-normal">(locked)</span>
+                      )}
+                    </label>
+                    <input
+                      required
+                      disabled={modalMode === 'edit'}
+                      value={subCode}
+                      onChange={(e) => {
+                        const nextCode = e.target.value;
+                        setSubCode(nextCode);
+                        if (modalMode === 'create' && !subAreaManual && nextCode.trim().length >= 3) {
+                          setSubArea(inferSubjectArea(nextCode, subName));
+                        }
+                      }}
+                      placeholder="e.g. CSM412N"
+                      className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Subject Area</label>
+                    <select
+                      value={subArea}
+                      onChange={(e) => {
+                        setSubArea(e.target.value as SubjectArea);
+                        setSubAreaManual(true);
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                    >
+                      {SUBJECT_AREAS.map((area) => (
+                        <option key={area} value={area}>
+                          {area}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block font-medium text-slate-700 mb-1">Subject Name</label>
                     <input
                       required
                       value={subName}
-                      onChange={(e) => setSubName(e.target.value)}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSubName(nextName);
+                        if (modalMode === 'create' && !subAreaManual && subCode.trim().length >= 3) {
+                          setSubArea(inferSubjectArea(subCode, nextName));
+                        }
+                      }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-md"
                     />
                   </div>
