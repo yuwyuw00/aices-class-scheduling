@@ -1,0 +1,1082 @@
+"""
+AI-CES v1 — FastAPI Application & REST API Endpoints.
+
+Runs with:
+  uvicorn backend.main:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import os
+import re
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pymongo.errors import DuplicateKeyError
+
+from .database import db_manager, serialize_doc
+from .models import (
+    AutoResolveRequest,
+    DayPattern,
+    GenerateScheduleRequest,
+    GenerateScheduleResponse,
+    InstructorCreate,
+    InstructorResponse,
+    InstructorUpdate,
+    MergeBlocksRequest,
+    RoomCreate,
+    RoomResponse,
+    RoomUpdate,
+    ScheduleBlockBase,
+    ScheduleBlockCreate,
+    ScheduleBlockPatch,
+    ScheduleBlockResponse,
+    ScheduleListResponse,
+    ScheduleMutationResponse,
+    SectionOfferingCreate,
+    SectionOfferingResponse,
+    SectionOfferingUpdate,
+    SemesterCreate,
+    SemesterResponse,
+    SemesterUpdate,
+    SubjectCreate,
+    SubjectResponse,
+    SubjectUpdate,
+    get_duration_slots,
+    slot_to_time_str,
+    utc_now,
+)
+from .seed import DEFAULT_SEMESTER_ID, seed_database
+from .solver import SolverInfeasibleError, auto_resolve_schedule, generate_schedule
+from .validator import compute_instructor_loads, tag_extra_load_blocks, validate_schedule
+
+load_dotenv()
+
+MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB limit
+SOLVER_NUM_WORKERS = int(os.getenv("SOLVER_NUM_WORKERS", "4"))
+AUTO_SEED_ON_STARTUP = os.getenv("AUTO_SEED_ON_STARTUP", "true").lower() == "true"
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(value: Any) -> str:
+    """Prevent CSV formula injection when opening exported schedules in Excel/Sheets."""
+    text = str(value if value is not None else "")
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _parse_cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173")
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    return origins or ["http://localhost:3000", "http://localhost:5173"]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db = await db_manager.connect()
+    if AUTO_SEED_ON_STARTUP:
+        await seed_database(db, force=False)
+    try:
+        yield
+    finally:
+        await db_manager.disconnect()
+
+
+app = FastAPI(
+    title="AI-CES v1 — CCS Class Schedule Generator & Conflict Resolution API",
+    version="1.0.0",
+    description=(
+        "AI-powered Class Schedule Generator and Conflict Resolution System for "
+        "Columban College, Inc. — College of Computer Studies (BSIT & BSCS)."
+    ),
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "Accept"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Internal Data Fetch Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _load_master_data() -> tuple[list[dict], list[dict], list[dict]]:
+    db = db_manager.get_db()
+    instructors = await db["instructors"].find({}).to_list(length=None)
+    rooms = await db["rooms"].find({}).to_list(length=None)
+    subjects = await db["subjects"].find({}).to_list(length=None)
+    return instructors, rooms, subjects
+
+
+async def _ensure_semester_exists(semester_id: str) -> dict[str, Any]:
+    db = db_manager.get_db()
+    sem = await db["semesters"].find_one({"semester_id": semester_id})
+    if not sem:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Semester '{semester_id}' not found.",
+        )
+    return sem
+
+
+# ---------------------------------------------------------------------------
+# Health & Seed
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok", "service": "ai-ces-v1-backend"}
+
+
+@app.post("/api/seed")
+async def trigger_seed(force: bool = Query(default=False)) -> dict[str, Any]:
+    db = db_manager.get_db()
+    counts = await seed_database(db, force=force)
+    return {"seeded": True, "default_semester_id": DEFAULT_SEMESTER_ID, "counts": counts}
+
+
+# ---------------------------------------------------------------------------
+# Master Data CRUD: Instructors
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/instructors", response_model=list[InstructorResponse])
+async def list_instructors(semester_id: Optional[str] = Query(default=None)):
+    db = db_manager.get_db()
+    instructors = await db["instructors"].find({}).sort("instructor_id", 1).to_list(length=None)
+
+    loads_map: dict[str, dict[str, int | bool]] = {}
+    if semester_id:
+        blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+        subjects = await db["subjects"].find({}).to_list(length=None)
+        subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+        ins_by_id = {i["instructor_id"]: i for i in instructors}
+        loads_map = compute_instructor_loads(blocks, subjects_by_code, ins_by_id)
+
+    results: list[dict[str, Any]] = []
+    for doc in instructors:
+        out = serialize_doc(doc)
+        max_loads = int(out.get("max_regular_loads", 8))
+        stats = loads_map.get(out["instructor_id"])
+        out["max_regular_units"] = max_loads * 3
+        out["current_loads"] = int(stats["current_loads"]) if stats else 0
+        out["current_units"] = int(stats["current_units"]) if stats else 0
+        out["is_extra_load"] = bool(stats["is_extra_load"]) if stats else False
+        results.append(out)
+    return results
+
+
+@app.post("/api/instructors", response_model=InstructorResponse, status_code=status.HTTP_201_CREATED)
+async def create_instructor(payload: InstructorCreate):
+    db = db_manager.get_db()
+    doc = payload.model_dump()
+    try:
+        res = await db["instructors"].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Instructor '{payload.instructor_id}' already exists.",
+        )
+    doc["_id"] = res.inserted_id
+    out = serialize_doc(doc)
+    out["max_regular_units"] = out["max_regular_loads"] * 3
+    return out
+
+
+@app.patch("/api/instructors/{instructor_id}", response_model=InstructorResponse)
+async def update_instructor(instructor_id: str, payload: InstructorUpdate):
+    db = db_manager.get_db()
+    existing = await db["instructors"].find_one({"instructor_id": instructor_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Instructor '{instructor_id}' not found.")
+
+    merged = serialize_doc(existing)
+    merged.pop("id", None)
+    updates = payload.model_dump(exclude_unset=True)
+    merged.update(updates)
+
+    # Re-validate full instructor invariants (e.g. Part-Time cap <= 5, allow_extra_load=False)
+    validated = InstructorCreate(**merged).model_dump()
+    await db["instructors"].replace_one({"instructor_id": instructor_id}, validated)
+    validated["id"] = str(existing["_id"])
+    validated["max_regular_units"] = validated["max_regular_loads"] * 3
+    return validated
+
+
+@app.delete("/api/instructors/{instructor_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_instructor(instructor_id: str):
+    db = db_manager.get_db()
+    res = await db["instructors"].delete_one({"instructor_id": instructor_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Instructor '{instructor_id}' not found.")
+
+
+# ---------------------------------------------------------------------------
+# Master Data CRUD: Rooms
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/rooms", response_model=list[RoomResponse])
+async def list_rooms():
+    db = db_manager.get_db()
+    docs = await db["rooms"].find({}).sort("room_code", 1).to_list(length=None)
+    return [serialize_doc(d) for d in docs]
+
+
+@app.post("/api/rooms", response_model=RoomResponse, status_code=status.HTTP_201_CREATED)
+async def create_room(payload: RoomCreate):
+    db = db_manager.get_db()
+    doc = payload.model_dump()
+    try:
+        res = await db["rooms"].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room '{payload.room_code}' already exists.",
+        )
+    doc["_id"] = res.inserted_id
+    return serialize_doc(doc)
+
+
+@app.patch("/api/rooms/{room_code}", response_model=RoomResponse)
+async def update_room(room_code: str, payload: RoomUpdate):
+    db = db_manager.get_db()
+    code = room_code.strip().upper()
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No update fields supplied.")
+    res = await db["rooms"].find_one_and_update(
+        {"room_code": code}, {"$set": updates}, return_document=True
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail=f"Room '{code}' not found.")
+    return serialize_doc(res)
+
+
+@app.delete("/api/rooms/{room_code}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_room(room_code: str):
+    db = db_manager.get_db()
+    code = room_code.strip().upper()
+    res = await db["rooms"].delete_one({"room_code": code})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Room '{code}' not found.")
+
+
+# ---------------------------------------------------------------------------
+# Master Data CRUD: Subjects
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/subjects", response_model=list[SubjectResponse])
+async def list_subjects(program: Optional[str] = Query(default=None)):
+    db = db_manager.get_db()
+    filt: dict[str, Any] = {}
+    if program:
+        filt["program"] = program.strip().upper()
+    docs = await db["subjects"].find(filt).sort("subject_code", 1).to_list(length=None)
+    return [serialize_doc(d) for d in docs]
+
+
+@app.post("/api/subjects", response_model=SubjectResponse, status_code=status.HTTP_201_CREATED)
+async def create_subject(payload: SubjectCreate):
+    db = db_manager.get_db()
+    doc = payload.model_dump()
+    try:
+        res = await db["subjects"].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Subject '{payload.subject_code}' already exists.",
+        )
+    doc["_id"] = res.inserted_id
+    return serialize_doc(doc)
+
+
+@app.patch("/api/subjects/{subject_code}", response_model=SubjectResponse)
+async def update_subject(subject_code: str, payload: SubjectUpdate):
+    db = db_manager.get_db()
+    code = subject_code.strip().upper()
+    existing = await db["subjects"].find_one({"subject_code": code})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Subject '{code}' not found.")
+
+    merged = serialize_doc(existing)
+    merged.pop("id", None)
+    merged.update(payload.model_dump(exclude_unset=True))
+    validated = SubjectCreate(**merged).model_dump()
+    await db["subjects"].replace_one({"subject_code": code}, validated)
+    validated["id"] = str(existing["_id"])
+    return validated
+
+
+@app.delete("/api/subjects/{subject_code}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_subject(subject_code: str):
+    db = db_manager.get_db()
+    code = subject_code.strip().upper()
+    res = await db["subjects"].delete_one({"subject_code": code})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Subject '{code}' not found.")
+
+
+# ---------------------------------------------------------------------------
+# Master Data CRUD: Semesters
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/semesters", response_model=list[SemesterResponse])
+async def list_semesters():
+    db = db_manager.get_db()
+    docs = await db["semesters"].find({}).sort("academic_year", -1).to_list(length=None)
+    return [serialize_doc(d) for d in docs]
+
+
+@app.post("/api/semesters", response_model=SemesterResponse, status_code=status.HTTP_201_CREATED)
+async def create_semester(payload: SemesterCreate):
+    db = db_manager.get_db()
+    now = utc_now()
+    doc = payload.model_dump()
+    doc["created_at"] = now
+    doc["updated_at"] = now
+    try:
+        res = await db["semesters"].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Semester '{payload.semester_id}' already exists.",
+        )
+    doc["_id"] = res.inserted_id
+    return serialize_doc(doc)
+
+
+@app.patch("/api/semesters/{semester_id}", response_model=SemesterResponse)
+async def update_semester(semester_id: str, payload: SemesterUpdate):
+    db = db_manager.get_db()
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No update fields supplied.")
+    updates["updated_at"] = utc_now()
+    res = await db["semesters"].find_one_and_update(
+        {"semester_id": semester_id}, {"$set": updates}, return_document=True
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail=f"Semester '{semester_id}' not found.")
+    return serialize_doc(res)
+
+
+@app.delete("/api/semesters/{semester_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_semester(semester_id: str):
+    db = db_manager.get_db()
+    res = await db["semesters"].delete_one({"semester_id": semester_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Semester '{semester_id}' not found.")
+    await db["section_offerings"].delete_many({"semester_id": semester_id})
+    await db["schedule_blocks"].delete_many({"semester_id": semester_id})
+
+
+# ---------------------------------------------------------------------------
+# Master Data CRUD: Section Offerings & CSV Import
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/offerings", response_model=list[SectionOfferingResponse])
+async def list_offerings(
+    semester_id: Optional[str] = Query(default=None),
+    program: Optional[str] = Query(default=None),
+    year_level: Optional[int] = Query(default=None, ge=1, le=4),
+    section: Optional[str] = Query(default=None),
+):
+    db = db_manager.get_db()
+    filt: dict[str, Any] = {}
+    if semester_id:
+        filt["semester_id"] = semester_id
+    if program:
+        filt["program"] = program.strip().upper()
+    if year_level is not None:
+        filt["year_level"] = year_level
+    if section:
+        filt["section"] = section.strip().upper()
+
+    docs = (
+        await db["section_offerings"]
+        .find(filt)
+        .sort([("program", 1), ("year_level", 1), ("section", 1), ("subject_code", 1)])
+        .to_list(length=None)
+    )
+    return [serialize_doc(d) for d in docs]
+
+
+@app.post("/api/offerings", response_model=SectionOfferingResponse, status_code=status.HTTP_201_CREATED)
+async def create_offering(payload: SectionOfferingCreate):
+    db = db_manager.get_db()
+    await _ensure_semester_exists(payload.semester_id)
+    doc = payload.model_dump()
+    try:
+        res = await db["section_offerings"].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Offering '{payload.offering_id}' already exists.",
+        )
+    doc["_id"] = res.inserted_id
+    return serialize_doc(doc)
+
+
+@app.patch("/api/offerings/{offering_id}", response_model=SectionOfferingResponse)
+async def update_offering(offering_id: str, payload: SectionOfferingUpdate):
+    db = db_manager.get_db()
+    existing = await db["section_offerings"].find_one({"offering_id": offering_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Offering '{offering_id}' not found.")
+
+    merged = serialize_doc(existing)
+    merged.pop("id", None)
+    merged.update(payload.model_dump(exclude_unset=True))
+    merged["section_code"] = f"{merged['program']} {merged['year_level']}-{merged['section']}"
+    validated = SectionOfferingCreate(**merged).model_dump()
+    await db["section_offerings"].replace_one({"offering_id": offering_id}, validated)
+    validated["id"] = str(existing["_id"])
+    return validated
+
+
+@app.delete("/api/offerings/{offering_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_offering(offering_id: str):
+    db = db_manager.get_db()
+    res = await db["section_offerings"].delete_one({"offering_id": offering_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Offering '{offering_id}' not found.")
+
+
+@app.post("/api/import/offerings-csv")
+async def import_offerings_csv(
+    semester_id: str = Query(..., min_length=3, max_length=48),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """
+    Import section offerings from a CSV file.
+    Expected columns:
+      subject_code, program, year_level, section, enrollee_size[, is_locked, merge_group_id]
+    """
+    await _ensure_semester_exists(semester_id)
+
+    raw_bytes = await file.read(MAX_CSV_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="CSV upload exceeds 5 MB maximum size.",
+        )
+
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="CSV file must be valid UTF-8 text.")
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV file has no header row.")
+
+    required_cols = {"subject_code", "program", "year_level", "section", "enrollee_size"}
+    present_cols = {c.strip().lower() for c in reader.fieldnames if c}
+    missing = required_cols - present_cols
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"CSV missing required column(s): {', '.join(sorted(missing))}.",
+        )
+
+    db = db_manager.get_db()
+    inserted = 0
+    updated = 0
+    errors: list[dict[str, Any]] = []
+
+    for row_num, raw_row in enumerate(reader, start=2):
+        row = {k.strip().lower(): (v.strip() if isinstance(v, str) else "") for k, v in raw_row.items() if k}
+        try:
+            subj = row["subject_code"].upper()
+            prog = row["program"].upper()
+            yl = int(row["year_level"])
+            sec = row["section"].upper()
+            size = int(row["enrollee_size"])
+            is_locked = row.get("is_locked", "false").lower() in ("true", "1", "yes")
+            mg = row.get("merge_group_id") or None
+            off_id = row.get("offering_id") or f"OFF-{semester_id}-{prog}{yl}{sec}-{subj}"
+            off_id = re.sub(r"[^A-Za-z0-9_-]", "", off_id)
+
+            model_obj = SectionOfferingCreate(
+                offering_id=off_id,
+                semester_id=semester_id,
+                subject_code=subj,
+                program=prog,  # type: ignore[arg-type]
+                year_level=yl,
+                section=sec,  # type: ignore[arg-type]
+                enrollee_size=size,
+                is_locked=is_locked,
+                merge_group_id=mg,
+            )
+            doc = model_obj.model_dump()
+            res = await db["section_offerings"].replace_one(
+                {"offering_id": doc["offering_id"]}, doc, upsert=True
+            )
+            if res.upserted_id is not None:
+                inserted += 1
+            else:
+                updated += 1
+        except Exception as exc:
+            errors.append({"row": row_num, "error": str(exc)})
+
+    return {
+        "semester_id": semester_id,
+        "inserted": inserted,
+        "updated": updated,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Scheduling Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/schedules/{semester_id}", response_model=ScheduleListResponse)
+async def get_schedule(
+    semester_id: str,
+    program: Optional[str] = Query(default=None),
+    year_level: Optional[int] = Query(default=None, ge=1, le=4),
+    section: Optional[str] = Query(default=None),
+    instructor_id: Optional[str] = Query(default=None),
+    day_pattern: Optional[DayPattern] = Query(default=None),
+):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+    all_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    instructors, rooms, subjects = await _load_master_data()
+
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    tag_extra_load_blocks(all_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(all_blocks, instructors, rooms, subjects)
+    instructor_loads = compute_instructor_loads(all_blocks, subjects_by_code, ins_by_id)
+
+    # Apply optional view filters (conflicts & instructor loads are always computed across full semester)
+    filtered: list[dict[str, Any]] = []
+    prog_upper = program.strip().upper() if program else None
+    sec_upper = section.strip().upper() if section else None
+
+    for blk in all_blocks:
+        if instructor_id and blk["instructor_id"] != instructor_id:
+            continue
+        if day_pattern and blk["day_pattern"] != day_pattern:
+            continue
+
+        sec_codes: list[str] = blk.get("section_codes") or []
+        if prog_upper or year_level is not None or sec_upper:
+            matched_section = False
+            for sc in sec_codes:
+                # Format: "BSCS 2-A"
+                parts = sc.split()
+                if len(parts) != 2 or "-" not in parts[1]:
+                    continue
+                sc_prog = parts[0].upper()
+                yl_str, sc_sec = parts[1].split("-", 1)
+                if prog_upper and sc_prog != prog_upper:
+                    continue
+                if year_level is not None and yl_str != str(year_level):
+                    continue
+                if sec_upper and sc_sec.upper() != sec_upper:
+                    continue
+                matched_section = True
+                break
+            if not matched_section:
+                continue
+
+        filtered.append(serialize_doc(blk))
+
+    filtered.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
+    return ScheduleListResponse(
+        semester_id=semester_id,
+        blocks=filtered,
+        conflicts=conflicts,
+        instructor_loads=instructor_loads,
+    )
+
+
+@app.post("/api/schedules/{semester_id}/generate", response_model=GenerateScheduleResponse)
+async def run_schedule_generator(
+    semester_id: str,
+    payload: GenerateScheduleRequest = GenerateScheduleRequest(),
+):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    offerings = await db["section_offerings"].find({"semester_id": semester_id}).to_list(length=None)
+    if not offerings:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No section offerings found for semester '{semester_id}'. Import or seed offerings first.",
+        )
+
+    existing_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    instructors, rooms, subjects = await _load_master_data()
+
+    try:
+        result = await asyncio.to_thread(
+            generate_schedule,
+            semester_id,
+            offerings,
+            existing_blocks,
+            instructors,
+            rooms,
+            subjects,
+            payload.enable_auto_merge,
+            payload.low_enrollment_threshold,
+            payload.max_time_seconds,
+            SOLVER_NUM_WORKERS,
+        )
+    except SolverInfeasibleError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    # Persist: keep locked blocks untouched; replace unlocked blocks atomically
+    await db["schedule_blocks"].delete_many({"semester_id": semester_id, "is_locked": {"$ne": True}})
+    new_unlocked = [dict(b) for b in result["blocks"] if not b.get("is_locked")]
+    if new_unlocked:
+        await db["schedule_blocks"].insert_many(new_unlocked)
+
+    # Refresh persisted extra-load flags on locked blocks too
+    for locked_blk in result["blocks"]:
+        if locked_blk.get("is_locked"):
+            await db["schedule_blocks"].update_one(
+                {"block_id": locked_blk["block_id"]},
+                {"$set": {"is_extra_load": bool(locked_blk.get("is_extra_load", False))}},
+            )
+
+    await db["semesters"].update_one(
+        {"semester_id": semester_id}, {"$set": {"updated_at": utc_now()}}
+    )
+
+    saved_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    saved_blocks.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
+    return GenerateScheduleResponse(
+        semester_id=semester_id,
+        blocks=[serialize_doc(b) for b in saved_blocks],
+        conflicts=result["conflicts"],
+        metrics=result["metrics"],
+        resolution_log=result["resolution_log"],
+    )
+
+
+@app.post(
+    "/api/schedules/{semester_id}/blocks",
+    response_model=ScheduleMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_schedule_block(semester_id: str, payload: ScheduleBlockCreate):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    block_id = f"BLK-{semester_id}-MAN-{uuid.uuid4().hex[:8].upper()}"
+    block_model = ScheduleBlockBase(
+        block_id=block_id,
+        semester_id=semester_id,
+        **payload.model_dump(),
+    )
+    doc = block_model.model_dump()
+    res = await db["schedule_blocks"].insert_one(doc)
+    doc["_id"] = res.inserted_id
+
+    all_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    instructors, rooms, subjects = await _load_master_data()
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    tag_extra_load_blocks(all_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(all_blocks, instructors, rooms, subjects)
+
+    created_doc = next((b for b in all_blocks if b["block_id"] == block_id), doc)
+    return ScheduleMutationResponse(
+        block=serialize_doc(created_doc),
+        conflicts=conflicts,
+        has_conflicts=any(c.severity in ("CRITICAL", "HIGH") for c in conflicts),
+    )
+
+
+@app.patch(
+    "/api/schedules/{semester_id}/blocks/{block_id}",
+    response_model=ScheduleMutationResponse,
+)
+async def update_schedule_block(
+    semester_id: str,
+    block_id: str,
+    payload: ScheduleBlockPatch,
+):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    existing = await db["schedule_blocks"].find_one(
+        {"semester_id": semester_id, "block_id": block_id}
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Schedule block '{block_id}' not found.")
+
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No update fields supplied.")
+
+    # Enforce locked block immutability unless the caller is explicitly unlocking it
+    currently_locked = bool(existing.get("is_locked", False))
+    will_be_locked = bool(updates.get("is_locked", currently_locked))
+    mutating_schedule_fields = bool(
+        set(updates.keys()) & {"instructor_id", "room_code", "day_pattern", "start_slot", "end_slot", "combined_enrollee_size"}
+    )
+    if currently_locked and will_be_locked and mutating_schedule_fields:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This schedule block is locked. Unlock it before modifying time, room, or instructor.",
+        )
+
+    merged = serialize_doc(existing)
+    merged.pop("id", None)
+    merged.update(updates)
+    if mutating_schedule_fields and "source" not in updates:
+        merged["source"] = "MANUAL_OVERRIDE"
+    if will_be_locked and "source" not in updates and not mutating_schedule_fields:
+        merged["source"] = "LOCKED"
+
+    # Auto-adjust end_slot if day_pattern or start_slot changed without explicit end_slot
+    if ("day_pattern" in updates or "start_slot" in updates) and "end_slot" not in updates:
+        subjects = await db["subjects"].find(
+            {"subject_code": {"$in": merged["subject_codes"]}}
+        ).to_list(length=None)
+        if subjects:
+            weekly_hrs = max(int(s["weekly_hours"]) for s in subjects)
+            expected_dur = get_duration_slots(merged["day_pattern"], weekly_hrs)
+            if expected_dur is not None:
+                merged["end_slot"] = min(28, int(merged["start_slot"]) + expected_dur)
+
+    validated = ScheduleBlockBase(**merged).model_dump()
+    await db["schedule_blocks"].replace_one(
+        {"semester_id": semester_id, "block_id": block_id}, validated
+    )
+
+    all_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    instructors, rooms, subjects = await _load_master_data()
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    tag_extra_load_blocks(all_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(all_blocks, instructors, rooms, subjects)
+
+    updated_doc = next((b for b in all_blocks if b["block_id"] == block_id), validated)
+    return ScheduleMutationResponse(
+        block=serialize_doc(updated_doc),
+        conflicts=conflicts,
+        has_conflicts=any(c.severity in ("CRITICAL", "HIGH") for c in conflicts),
+    )
+
+
+@app.delete(
+    "/api/schedules/{semester_id}/blocks/{block_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_schedule_block(semester_id: str, block_id: str):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+    existing = await db["schedule_blocks"].find_one(
+        {"semester_id": semester_id, "block_id": block_id}
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Schedule block '{block_id}' not found.")
+    if existing.get("is_locked"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete a locked schedule block. Unlock it first.",
+        )
+    await db["schedule_blocks"].delete_one({"semester_id": semester_id, "block_id": block_id})
+
+
+@app.post("/api/schedules/{semester_id}/merge", response_model=ScheduleMutationResponse)
+async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
+    """
+    Merge 2+ existing unlocked schedule blocks (or unscheduled offerings) into a single
+    shared schedule block (PATHFIT_SHARED or LOW_ENROLLMENT_MERGE), validating room capacity
+    and real-time conflicts.
+    """
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+    instructors, rooms, subjects = await _load_master_data()
+    rooms_by_code = {r["room_code"].upper(): r for r in rooms}
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+
+    if len(payload.block_ids) >= 2:
+        blocks_to_merge = await db["schedule_blocks"].find(
+            {"semester_id": semester_id, "block_id": {"$in": payload.block_ids}}
+        ).to_list(length=None)
+        if len(blocks_to_merge) < 2:
+            raise HTTPException(status_code=404, detail="At least 2 matching blocks are required to merge.")
+        if any(b.get("is_locked") for b in blocks_to_merge):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot merge locked blocks. Unlock them first.",
+            )
+
+        anchor = blocks_to_merge[0]
+        offering_ids = list(dict.fromkeys(oid for b in blocks_to_merge for oid in b["offering_ids"]))
+        subject_codes = list(dict.fromkeys(sc for b in blocks_to_merge for sc in b["subject_codes"]))
+        section_codes = list(dict.fromkeys(sc for b in blocks_to_merge for sc in b["section_codes"]))
+        combined_size = sum(int(b["combined_enrollee_size"]) for b in blocks_to_merge)
+
+        room_code = (payload.room_code or anchor["room_code"]).upper()
+        instructor_id = payload.instructor_id or anchor["instructor_id"]
+        day_pattern = payload.day_pattern or anchor["day_pattern"]
+        start_slot = payload.start_slot if payload.start_slot is not None else int(anchor["start_slot"])
+        end_slot = payload.end_slot if payload.end_slot is not None else int(anchor["end_slot"])
+
+        room = rooms_by_code.get(room_code)
+        if not room:
+            raise HTTPException(status_code=400, detail=f"Room '{room_code}' not found.")
+        if combined_size > int(room["student_capacity"]):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Combined enrollee size ({combined_size}) exceeds "
+                    f"{room_code} capacity ({room['student_capacity']})."
+                ),
+            )
+
+        merged_block_id = f"BLK-{semester_id}-MRG-{uuid.uuid4().hex[:8].upper()}"
+        merged_model = ScheduleBlockBase(
+            block_id=merged_block_id,
+            semester_id=semester_id,
+            offering_ids=offering_ids,
+            subject_codes=subject_codes,
+            section_codes=section_codes,
+            combined_enrollee_size=combined_size,
+            instructor_id=instructor_id,
+            room_code=room_code,
+            day_pattern=day_pattern,
+            start_slot=start_slot,
+            end_slot=end_slot,
+            is_locked=payload.is_locked,
+            is_merged=True,
+            merge_reason=payload.merge_reason,
+            source="LOCKED" if payload.is_locked else "MANUAL_OVERRIDE",
+        )
+
+        await db["schedule_blocks"].delete_many(
+            {"semester_id": semester_id, "block_id": {"$in": payload.block_ids}}
+        )
+        doc = merged_model.model_dump()
+        res = await db["schedule_blocks"].insert_one(doc)
+        doc["_id"] = res.inserted_id
+
+    elif len(payload.offering_ids) >= 2:
+        offs = await db["section_offerings"].find(
+            {"semester_id": semester_id, "offering_id": {"$in": payload.offering_ids}}
+        ).to_list(length=None)
+        if len(offs) < 2:
+            raise HTTPException(status_code=404, detail="At least 2 matching offerings are required to merge.")
+
+        if not (payload.room_code and payload.instructor_id and payload.day_pattern and payload.start_slot is not None and payload.end_slot is not None):
+            raise HTTPException(
+                status_code=400,
+                detail="Merging raw offerings requires room_code, instructor_id, day_pattern, start_slot, and end_slot.",
+            )
+
+        room_code = payload.room_code.upper()
+        room = rooms_by_code.get(room_code)
+        combined_size = sum(int(o["enrollee_size"]) for o in offs)
+        if not room or combined_size > int(room["student_capacity"]):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Room '{room_code}' cannot accommodate combined size of {combined_size} enrollees.",
+            )
+
+        merged_block_id = f"BLK-{semester_id}-MRG-{uuid.uuid4().hex[:8].upper()}"
+        merged_model = ScheduleBlockBase(
+            block_id=merged_block_id,
+            semester_id=semester_id,
+            offering_ids=[o["offering_id"] for o in offs],
+            subject_codes=list(dict.fromkeys(o["subject_code"].upper() for o in offs)),
+            section_codes=list(dict.fromkeys(o["section_code"] for o in offs)),
+            combined_enrollee_size=combined_size,
+            instructor_id=payload.instructor_id,
+            room_code=room_code,
+            day_pattern=payload.day_pattern,
+            start_slot=payload.start_slot,
+            end_slot=payload.end_slot,
+            is_locked=payload.is_locked,
+            is_merged=True,
+            merge_reason=payload.merge_reason,
+            source="LOCKED" if payload.is_locked else "MANUAL_OVERRIDE",
+        )
+        doc = merged_model.model_dump()
+        res = await db["schedule_blocks"].insert_one(doc)
+        doc["_id"] = res.inserted_id
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least 2 block_ids or 2 offering_ids to merge.",
+        )
+
+    all_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    tag_extra_load_blocks(all_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(all_blocks, instructors, rooms, subjects)
+    merged_doc = next((b for b in all_blocks if b["block_id"] == merged_block_id), doc)
+
+    return ScheduleMutationResponse(
+        block=serialize_doc(merged_doc),
+        conflicts=conflicts,
+        has_conflicts=any(c.severity in ("CRITICAL", "HIGH") for c in conflicts),
+    )
+
+
+@app.post("/api/schedules/{semester_id}/auto-resolve", response_model=GenerateScheduleResponse)
+async def auto_resolve_conflicts(
+    semester_id: str,
+    payload: AutoResolveRequest = AutoResolveRequest(),
+):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    existing_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    if not existing_blocks:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No schedule blocks exist for semester '{semester_id}'. Generate a schedule first.",
+        )
+
+    instructors, rooms, subjects = await _load_master_data()
+
+    try:
+        result = await asyncio.to_thread(
+            auto_resolve_schedule,
+            semester_id,
+            existing_blocks,
+            instructors,
+            rooms,
+            subjects,
+            payload.max_time_seconds,
+            SOLVER_NUM_WORKERS,
+        )
+    except SolverInfeasibleError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    # Persist resolved unlocked blocks while leaving locked blocks untouched
+    for blk in result["blocks"]:
+        if not blk.get("is_locked"):
+            await db["schedule_blocks"].replace_one(
+                {"semester_id": semester_id, "block_id": blk["block_id"]},
+                dict(blk),
+                upsert=True,
+            )
+        else:
+            await db["schedule_blocks"].update_one(
+                {"semester_id": semester_id, "block_id": blk["block_id"]},
+                {"$set": {"is_extra_load": bool(blk.get("is_extra_load", False))}},
+            )
+
+    await db["semesters"].update_one(
+        {"semester_id": semester_id}, {"$set": {"updated_at": utc_now()}}
+    )
+
+    saved_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+    saved_blocks.sort(key=lambda b: (b["day_pattern"], b["start_slot"], b["room_code"]))
+    return GenerateScheduleResponse(
+        semester_id=semester_id,
+        blocks=[serialize_doc(b) for b in saved_blocks],
+        conflicts=result["conflicts"],
+        metrics=result["metrics"],
+        resolution_log=result["resolution_log"],
+    )
+
+
+@app.get("/api/schedules/{semester_id}/export")
+async def export_schedule(
+    semester_id: str,
+    format: str = Query(default="csv", pattern=r"^csv$"),
+):
+    await _ensure_semester_exists(semester_id)
+    db = db_manager.get_db()
+
+    blocks = (
+        await db["schedule_blocks"]
+        .find({"semester_id": semester_id})
+        .sort([("day_pattern", 1), ("start_slot", 1), ("room_code", 1)])
+        .to_list(length=None)
+    )
+    instructors, _, subjects = await _load_master_data()
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+    subj_by_code = {s["subject_code"].upper(): s for s in subjects}
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "Block ID",
+            "Subject Code(s)",
+            "Subject Title(s)",
+            "Section(s)",
+            "Enrollees",
+            "Day Pattern",
+            "Start Time",
+            "End Time",
+            "Room",
+            "Instructor ID",
+            "Instructor Name",
+            "Locked",
+            "Merged",
+            "Merge Reason",
+            "Source",
+            "Extra Load",
+        ]
+    )
+
+    for blk in blocks:
+        subj_codes = blk.get("subject_codes") or []
+        titles = [subj_by_code.get(c, {}).get("subject_name", c) for c in subj_codes]
+        ins_name = ins_by_id.get(blk["instructor_id"], {}).get("name", blk["instructor_id"])
+        writer.writerow(
+            [
+                _safe_csv_cell(blk["block_id"]),
+                _safe_csv_cell(" / ".join(subj_codes)),
+                _safe_csv_cell(" / ".join(titles)),
+                _safe_csv_cell(", ".join(blk.get("section_codes") or [])),
+                blk["combined_enrollee_size"],
+                _safe_csv_cell(blk["day_pattern"]),
+                _safe_csv_cell(blk.get("start_time") or slot_to_time_str(blk["start_slot"])),
+                _safe_csv_cell(blk.get("end_time") or slot_to_time_str(blk["end_slot"])),
+                _safe_csv_cell(blk["room_code"]),
+                _safe_csv_cell(blk["instructor_id"]),
+                _safe_csv_cell(ins_name),
+                "Yes" if blk.get("is_locked") else "No",
+                "Yes" if blk.get("is_merged") else "No",
+                _safe_csv_cell(blk.get("merge_reason") or ""),
+                _safe_csv_cell(blk.get("source") or ""),
+                "Yes" if blk.get("is_extra_load") else "No",
+            ]
+        )
+
+    safe_sem = re.sub(r"[^A-Za-z0-9_-]", "_", semester_id)
+    filename = f"AI-CES_CCS_Schedule_{safe_sem}.csv"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

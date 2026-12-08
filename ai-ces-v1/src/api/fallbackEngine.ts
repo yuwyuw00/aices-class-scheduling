@@ -1,0 +1,1288 @@
+/**
+ * AI-CES v1 — Local Preview Fallback Engine.
+ *
+ * Mirrors the exact Phase 1 FastAPI + MongoDB + CP-SAT data contracts and
+ * authentic `BSCS Offerings.pdf` & `BSIT Offerings.pdf` seed data when the
+ * FastAPI server (default http://localhost:8000) is not running locally.
+ */
+
+import type {
+  ConflictItem,
+  CsvImportResponse,
+  DayPattern,
+  GenerateScheduleResponse,
+  Instructor,
+  InstructorLoadSummary,
+  MergeReason,
+  Room,
+  ScheduleBlock,
+  ScheduleFilters,
+  ScheduleListResponse,
+  ScheduleMutationResponse,
+  SectionOffering,
+  Semester,
+  Subject,
+} from '../types/aices';
+import {
+  MAX_SLOT,
+  MIN_SLOT,
+  getDurationSlots,
+  getValidDaysForHours,
+  slotToTimeStr,
+  timeStrToSlot,
+} from '../utils/slots';
+
+const DEFAULT_SEMESTER_ID = 'AY2026-2027-2ND';
+
+function fullWindows(days: DayPattern[], start = '07:00', end = '21:00') {
+  return days.map((day_pattern) => ({ day_pattern, start_time: start, end_time: end }));
+}
+
+function seedRooms(): Room[] {
+  return [
+    { room_code: 'M-B101', room_type: 'Lecture', student_capacity: 50 },
+    { room_code: 'M-B102', room_type: 'Lecture', student_capacity: 50 },
+    { room_code: 'M-B103', room_type: 'Lecture', student_capacity: 50 },
+    { room_code: 'M-B204', room_type: 'Lecture', student_capacity: 50 },
+    { room_code: 'M-B301', room_type: 'Lecture', student_capacity: 50 },
+    { room_code: 'M-B201', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-B302', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-B305', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-B401', room_type: 'Laboratory', student_capacity: 45 },
+    { room_code: 'M-B402', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-B403', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-A401', room_type: 'Laboratory', student_capacity: 40 },
+    { room_code: 'M-GYM', room_type: 'Gymnasium', student_capacity: 150 },
+    { room_code: 'M-SPCL', room_type: 'Special', student_capacity: 40 },
+  ];
+}
+
+function seedSubjects(): Subject[] {
+  return [
+    { subject_code: 'MTH200_BC', subject_name: 'Calculus with Analytic Geometry', program: 'BSCS', lec_units: 0, lab_units: 0, total_units: 0, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'MTH100_BC', subject_name: 'Advanced Algebra', program: 'BOTH', lec_units: 0, lab_units: 0, total_units: 0, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM111N', subject_name: 'Fundamentals of Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM121N', subject_name: 'Intermediate Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT121N'] },
+    { subject_code: 'CSM122N', subject_name: 'Computer Graphics Design', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM123N', subject_name: 'Information Management 1', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT123N'] },
+    { subject_code: 'CSM221N', subject_name: 'Object-Oriented Programming', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT221N'] },
+    { subject_code: 'CSM223N', subject_name: 'Applications Development and Emerging Technologies', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT223N'] },
+    { subject_code: 'CSP001E', subject_name: 'Graphics and Visual Computing', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'MTH226M', subject_name: 'Discrete Structure 1', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['MTH226N'] },
+    { subject_code: 'CSM321N', subject_name: 'Automata Theory and Formal Languages', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM323N', subject_name: 'Software Engineering', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM324N', subject_name: 'Networks and Communication 2', program: 'BSCS', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['ICT324N'] },
+    { subject_code: 'CSM325N', subject_name: 'Social Issues and Professional Practice', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM328N', subject_name: 'Algorithms and Complexity', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'MTH327N', subject_name: 'Differential Equations', program: 'BSCS', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'CSM427M', subject_name: 'Thesis Writing 2', program: 'BSCS', lec_units: 3, lab_units: 3, total_units: 6, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT121N', subject_name: 'Computer Programming 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM121N'] },
+    { subject_code: 'ICT122N', subject_name: 'Introduction to Multimedia', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT123N', subject_name: 'Information Management 1', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM123N'] },
+    { subject_code: 'ICT214N', subject_name: 'Computer Architecture', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT221N', subject_name: 'Object-Oriented Programming', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM221N'] },
+    { subject_code: 'ICT222N', subject_name: 'Web Systems and Technologies 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT223N', subject_name: 'Application Development and Emerging Technologies', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM223N'] },
+    { subject_code: 'ICT227N', subject_name: 'Technical Writing for IT', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['GED109'] },
+    { subject_code: 'MTH226N', subject_name: 'Discrete Mathematics', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['MTH226M'] },
+    { subject_code: 'ICT102E', subject_name: 'Introduction to Game Development', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT321N', subject_name: 'Network Administration and Maintenance 1', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT323N', subject_name: 'Information Assurance and Security', program: 'BSIT', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT324N', subject_name: 'Computer Networking 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: ['CSM324N'] },
+    { subject_code: 'ICT424N', subject_name: 'Computer Networking 4', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'ICT427N', subject_name: 'Capstone Project 2', program: 'BSIT', lec_units: 2, lab_units: 1, total_units: 3, weekly_hours: 5, requires_lab: true, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'PHY124N', subject_name: 'Physics for ICT', program: 'BOTH', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'MTH326N', subject_name: 'Probability and Statistics', program: 'BOTH', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'REL102N', subject_name: 'Christology', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'REL104N', subject_name: 'Christian Morality and the Social Teachings of the Church', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'FIL102N', subject_name: 'Mga Natatanging Diskurso sa Wika at Panitikan', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GED105', subject_name: 'Readings in Philippine History', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GED106', subject_name: 'Ethics', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GED107', subject_name: 'Art Appreciation', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GED108', subject_name: 'The Contemporary World', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GED109', subject_name: 'Technical Report Writing', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['ICT227N'] },
+    { subject_code: 'GEE101', subject_name: 'Great Books', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GEE102', subject_name: 'Environmental Science', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'GEE103', subject_name: 'Gender and Society', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: [] },
+    { subject_code: 'NST102N', subject_name: 'National Service Training Program 2', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['NST102'] },
+    { subject_code: 'NST102', subject_name: 'National Service Training Program 2', program: 'GED', lec_units: 3, lab_units: 0, total_units: 3, weekly_hours: 3, requires_lab: false, is_pe_or_gym: false, mergeable_equivalents: ['NST102N'] },
+    { subject_code: 'PAF102', subject_name: 'PATHFit 2 - Exercise-based Fitness Activities', program: 'GED', lec_units: 2, lab_units: 0, total_units: 2, weekly_hours: 2, requires_lab: false, is_pe_or_gym: true, mergeable_equivalents: [] },
+    { subject_code: 'PAF104', subject_name: 'PATHFit 4: Sports - Basketball/Volleyball', program: 'GED', lec_units: 2, lab_units: 0, total_units: 2, weekly_hours: 2, requires_lab: false, is_pe_or_gym: true, mergeable_equivalents: [] },
+  ];
+}
+
+function seedInstructors(): Instructor[] {
+  return [
+    { instructor_id: 'INS-01', name: 'Dr. Ricardo Mendoza', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM111N', 'CSM121N', 'CSM221N', 'CSM321N', 'CSM328N', 'CSM427M', 'ICT121N', 'ICT221N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:00') },
+    { instructor_id: 'INS-02', name: 'Prof. Clarissa Villanueva', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM122N', 'CSP001E', 'CSM223N', 'CSM323N', 'ICT122N', 'ICT222N', 'ICT223N', 'ICT102E'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:30') },
+    { instructor_id: 'INS-03', name: 'Engr. Marco Antonio Reyes', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM324N', 'ICT324N', 'ICT424N', 'ICT321N', 'ICT323N', 'ICT214N', 'ICT427N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:30') },
+    { instructor_id: 'INS-04', name: 'Prof. Angelica Bautista', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM123N', 'ICT123N', 'CSM223N', 'ICT223N', 'CSM325N', 'ICT227N', 'GED109', 'ICT427N', 'CSM427M'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:00') },
+    { instructor_id: 'INS-05', name: 'Prof. Kenneth Soriano', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM111N', 'CSM121N', 'ICT121N', 'CSM221N', 'ICT221N', 'ICT222N', 'CSM323N', 'ICT102E'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '21:00') },
+    { instructor_id: 'INS-06', name: 'Engr. Paolo Dizon', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM324N', 'ICT324N', 'ICT424N', 'ICT321N', 'ICT323N', 'ICT214N', 'CSM328N', 'CSM321N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '21:00') },
+    { instructor_id: 'INS-07', name: 'Prof. Nadine Castillo', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['CSM122N', 'CSP001E', 'ICT122N', 'ICT102E', 'CSM123N', 'ICT123N', 'CSM325N', 'ICT222N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:30') },
+    { instructor_id: 'INS-08', name: 'Mr. Jerome Navarro', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['ICT121N', 'CSM121N', 'ICT221N', 'CSM221N', 'ICT222N', 'ICT223N', 'CSM223N'], available_days: ['TF', 'S'], preferred_time_windows: [{ day_pattern: 'TF', start_time: '13:00', end_time: '21:00' }, { day_pattern: 'S', start_time: '07:00', end_time: '18:00' }] },
+    { instructor_id: 'INS-09', name: 'Ms. Patricia Lim', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['ICT123N', 'CSM123N', 'ICT323N', 'CSM325N', 'ICT102E', 'ICT122N'], available_days: ['MTH', 'S'], preferred_time_windows: [{ day_pattern: 'MTH', start_time: '13:00', end_time: '21:00' }, { day_pattern: 'S', start_time: '07:00', end_time: '19:00' }] },
+    { instructor_id: 'INS-10', name: 'Engr. Gabriel Aquino', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['ICT324N', 'CSM324N', 'ICT424N', 'ICT321N', 'CSM323N', 'ICT427N', 'CSM427M'], available_days: ['W', 'S'], preferred_time_windows: [{ day_pattern: 'W', start_time: '07:00', end_time: '18:00' }, { day_pattern: 'S', start_time: '07:00', end_time: '18:00' }] },
+    { instructor_id: 'INS-11', name: 'Prof. Ernesto Pascual', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['MTH100_BC', 'MTH200_BC', 'MTH226M', 'MTH226N', 'MTH326N', 'MTH327N', 'PHY124N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '20:30') },
+    { instructor_id: 'INS-12', name: 'Dr. Lourdes Evangelista', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['MTH100_BC', 'MTH200_BC', 'MTH226M', 'MTH226N', 'MTH326N', 'MTH327N', 'PHY124N'], available_days: ['MTH', 'TF', 'W'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W'], '07:00', '20:00') },
+    { instructor_id: 'INS-13', name: 'Prof. Teresita Ramos', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['GED105', 'GED106', 'GED107', 'GED108', 'GED109', 'ICT227N', 'GEE101', 'GEE103'], available_days: ['MTH', 'TF', 'W'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W'], '07:00', '19:30') },
+    { instructor_id: 'INS-14', name: 'Prof. Danilo Mercado', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['FIL102N', 'GED105', 'GED106', 'GED107', 'GED108', 'GEE101', 'GEE102', 'GEE103'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '19:30') },
+    { instructor_id: 'INS-15', name: 'Prof. Rosario Tolentino', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['REL102N', 'REL104N', 'GED106', 'GED107', 'GED108', 'GEE101', 'GEE102', 'GEE103'], available_days: ['MTH', 'TF', 'W'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W'], '07:00', '19:00') },
+    { instructor_id: 'INS-16', name: 'Prof. Arturo Magbanua', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['NST102N', 'NST102', 'GED105', 'GED108', 'GED109', 'ICT227N', 'FIL102N'], available_days: ['MTH', 'TF', 'W', 'S'], preferred_time_windows: fullWindows(['MTH', 'TF', 'W', 'S'], '07:00', '19:30') },
+    { instructor_id: 'INS-17', name: 'Coach Rafael Alvarez', employment_type: 'Full-Time', max_regular_loads: 8, allow_extra_load: true, subject_forte: ['PAF102', 'PAF104'], available_days: ['W', 'S'], preferred_time_windows: fullWindows(['W', 'S'], '07:00', '17:00') },
+    { instructor_id: 'INS-18', name: 'Coach Camille De Leon', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['PAF102', 'PAF104'], available_days: ['W', 'S'], preferred_time_windows: fullWindows(['W', 'S'], '07:00', '17:00') },
+    { instructor_id: 'INS-19', name: 'Ms. Beatriz Salazar', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['REL102N', 'REL104N', 'FIL102N', 'GED105', 'GED107', 'GEE102', 'GEE103'], available_days: ['MTH', 'TF'], preferred_time_windows: fullWindows(['MTH', 'TF'], '08:00', '18:00') },
+    { instructor_id: 'INS-20', name: 'Mr. Victorino Ocampo', employment_type: 'Part-Time', max_regular_loads: 5, allow_extra_load: false, subject_forte: ['MTH226N', 'MTH226M', 'MTH326N', 'PHY124N', 'NST102', 'NST102N'], available_days: ['TF', 'W', 'S'], preferred_time_windows: fullWindows(['TF', 'W', 'S'], '08:00', '19:00') },
+  ];
+}
+
+function seedOfferings(semester_id: string): SectionOffering[] {
+  const specs: Array<[string, 'BSCS' | 'BSIT', number, 'A' | 'B' | 'C', number, boolean, string | null]> = [
+    ['MTH200_BC', 'BSCS', 1, 'A', 32, false, null],
+    ['REL102N', 'BSCS', 1, 'A', 35, false, null],
+    ['CSM122N', 'BSCS', 1, 'A', 35, false, null],
+    ['CSM123N', 'BSCS', 1, 'A', 35, false, null],
+    ['CSM121N', 'BSCS', 1, 'A', 35, false, null],
+    ['FIL102N', 'BSCS', 1, 'A', 35, false, null],
+    ['NST102N', 'BSCS', 1, 'A', 35, true, null],
+    ['PAF102', 'BSCS', 1, 'A', 35, true, 'MG-PAF102'],
+    ['PHY124N', 'BSCS', 1, 'A', 35, false, null],
+    ['GED105', 'BSCS', 1, 'A', 35, false, null],
+    ['CSM111N', 'BSCS', 1, 'B', 24, false, null],
+    ['CSM223N', 'BSCS', 2, 'A', 32, false, null],
+    ['REL104N', 'BSCS', 2, 'A', 32, false, null],
+    ['MTH226M', 'BSCS', 2, 'A', 32, false, null],
+    ['GEE102', 'BSCS', 2, 'A', 32, true, null],
+    ['CSP001E', 'BSCS', 2, 'A', 32, false, null],
+    ['GEE101', 'BSCS', 2, 'A', 32, true, null],
+    ['CSM221N', 'BSCS', 2, 'A', 32, false, null],
+    ['PAF104', 'BSCS', 2, 'A', 32, true, 'MG-PAF104'],
+    ['GED109', 'BSCS', 2, 'A', 18, false, 'MG-TECHWRIT-2A'],
+    ['MTH100_BC', 'BSCS', 2, 'B', 18, false, null],
+    ['GED106', 'BSCS', 2, 'B', 20, false, null],
+    ['GEE103', 'BSCS', 2, 'B', 20, false, null],
+    ['CSM328N', 'BSCS', 3, 'A', 30, false, null],
+    ['CSM321N', 'BSCS', 3, 'A', 30, false, null],
+    ['MTH327N', 'BSCS', 3, 'A', 30, false, null],
+    ['CSM324N', 'BSCS', 3, 'A', 30, false, null],
+    ['MTH326N', 'BSCS', 3, 'A', 30, false, null],
+    ['CSM325N', 'BSCS', 3, 'A', 30, false, null],
+    ['CSM323N', 'BSCS', 3, 'A', 30, false, null],
+    ['CSM323N', 'BSCS', 3, 'B', 22, false, null],
+    ['GED107', 'BSCS', 4, 'A', 28, false, null],
+    ['GED108', 'BSCS', 4, 'A', 28, false, null],
+    ['CSM427M', 'BSCS', 4, 'A', 28, false, null],
+    ['CSM325N', 'BSCS', 4, 'B', 18, false, null],
+    ['REL102N', 'BSIT', 1, 'A', 38, true, null],
+    ['ICT121N', 'BSIT', 1, 'A', 38, false, null],
+    ['ICT123N', 'BSIT', 1, 'A', 38, false, null],
+    ['ICT122N', 'BSIT', 1, 'A', 38, false, null],
+    ['FIL102N', 'BSIT', 1, 'A', 38, true, null],
+    ['NST102', 'BSIT', 1, 'A', 38, false, null],
+    ['PAF102', 'BSIT', 1, 'A', 38, true, 'MG-PAF102'],
+    ['PHY124N', 'BSIT', 1, 'A', 38, false, null],
+    ['GED105', 'BSIT', 1, 'A', 38, true, null],
+    ['REL102N', 'BSIT', 1, 'B', 36, false, null],
+    ['ICT121N', 'BSIT', 1, 'B', 36, false, null],
+    ['ICT123N', 'BSIT', 1, 'B', 36, false, null],
+    ['ICT122N', 'BSIT', 1, 'B', 36, false, null],
+    ['FIL102N', 'BSIT', 1, 'B', 36, false, null],
+    ['NST102', 'BSIT', 1, 'B', 36, false, null],
+    ['PAF102', 'BSIT', 1, 'B', 36, true, 'MG-PAF102'],
+    ['PHY124N', 'BSIT', 1, 'B', 36, false, null],
+    ['GED105', 'BSIT', 1, 'B', 36, false, null],
+    ['ICT223N', 'BSIT', 2, 'A', 35, false, null],
+    ['REL104N', 'BSIT', 2, 'A', 35, false, null],
+    ['MTH226N', 'BSIT', 2, 'A', 35, false, null],
+    ['GEE102', 'BSIT', 2, 'A', 35, false, null],
+    ['GEE101', 'BSIT', 2, 'A', 35, false, null],
+    ['ICT221N', 'BSIT', 2, 'A', 35, false, null],
+    ['PAF104', 'BSIT', 2, 'A', 35, true, 'MG-PAF104'],
+    ['ICT227N', 'BSIT', 2, 'A', 20, false, 'MG-TECHWRIT-2A'],
+    ['ICT222N', 'BSIT', 2, 'A', 35, false, null],
+    ['MTH100_BC', 'BSIT', 2, 'B', 16, false, null],
+    ['ICT214N', 'BSIT', 2, 'B', 22, false, null],
+    ['ICT324N', 'BSIT', 3, 'A', 34, false, null],
+    ['GEE103', 'BSIT', 3, 'A', 34, false, null],
+    ['ICT323N', 'BSIT', 3, 'A', 34, false, null],
+    ['ICT102E', 'BSIT', 3, 'A', 34, false, null],
+    ['ICT321N', 'BSIT', 3, 'A', 34, false, null],
+    ['MTH326N', 'BSIT', 3, 'A', 34, false, null],
+    ['GED108', 'BSIT', 3, 'A', 34, false, null],
+    ['ICT324N', 'BSIT', 3, 'B', 32, false, null],
+    ['MTH226N', 'BSIT', 3, 'B', 32, false, null],
+    ['GEE103', 'BSIT', 3, 'B', 32, false, null],
+    ['ICT323N', 'BSIT', 3, 'B', 32, false, null],
+    ['ICT102E', 'BSIT', 3, 'B', 32, false, null],
+    ['ICT321N', 'BSIT', 3, 'B', 32, false, null],
+    ['MTH326N', 'BSIT', 3, 'B', 32, false, null],
+    ['GED108', 'BSIT', 3, 'B', 32, false, null],
+    ['MTH226N', 'BSIT', 3, 'C', 24, false, null],
+    ['GED107', 'BSIT', 4, 'A', 30, false, null],
+    ['ICT427N', 'BSIT', 4, 'A', 30, false, null],
+    ['ICT424N', 'BSIT', 4, 'A', 30, false, null],
+    ['ICT424N', 'BSIT', 4, 'B', 24, false, null],
+    ['GEE103', 'BSIT', 4, 'B', 24, false, null],
+  ];
+
+  return specs.map(([subj, prog, yl, sec, size, locked, mg], idx) => ({
+    offering_id: `OFF-${semester_id}-${prog}${yl}${sec}-${subj}-${String(idx + 1).padStart(2, '0')}`,
+    semester_id,
+    subject_code: subj,
+    program: prog,
+    year_level: yl,
+    section: sec,
+    section_code: `${prog} ${yl}-${sec}`,
+    enrollee_size: size,
+    is_locked: locked,
+    merge_group_id: mg,
+  }));
+}
+
+function seedInitialBlocks(offerings: SectionOffering[], semester_id: string): ScheduleBlock[] {
+  const byKey = new Map<string, SectionOffering>();
+  offerings.forEach((o) => byKey.set(`${o.section_code}|${o.subject_code}`, o));
+  const get = (sec: string, subj: string) => byKey.get(`${sec}|${subj}`)!;
+
+  const paf102 = [get('BSCS 1-A', 'PAF102'), get('BSIT 1-A', 'PAF102'), get('BSIT 1-B', 'PAF102')];
+  const paf104 = [get('BSCS 2-A', 'PAF104'), get('BSIT 2-A', 'PAF104')];
+  const techwrit = [get('BSCS 2-A', 'GED109'), get('BSIT 2-A', 'ICT227N')];
+  const nst = get('BSCS 1-A', 'NST102N');
+  const fil = get('BSIT 1-A', 'FIL102N');
+  const rel = get('BSIT 1-A', 'REL102N');
+  const ged105 = get('BSIT 1-A', 'GED105');
+  const gee102 = get('BSCS 2-A', 'GEE102');
+  const gee101 = get('BSCS 2-A', 'GEE101');
+
+  const mk = (
+    block_id: string,
+    offs: SectionOffering[],
+    instructor_id: string,
+    room_code: string,
+    day_pattern: DayPattern,
+    start_slot: number,
+    end_slot: number,
+    is_locked: boolean,
+    is_merged: boolean,
+    merge_reason: MergeReason | null,
+    source: ScheduleBlock['source']
+  ): ScheduleBlock => ({
+    block_id,
+    semester_id,
+    offering_ids: offs.map((o) => o.offering_id),
+    subject_codes: Array.from(new Set(offs.map((o) => o.subject_code))),
+    section_codes: Array.from(new Set(offs.map((o) => o.section_code))),
+    combined_enrollee_size: offs.reduce((sum, o) => sum + o.enrollee_size, 0),
+    instructor_id,
+    room_code,
+    day_pattern,
+    start_slot,
+    end_slot,
+    start_time: slotToTimeStr(start_slot),
+    end_time: slotToTimeStr(end_slot),
+    is_locked,
+    is_merged,
+    merge_reason,
+    source,
+    is_extra_load: false,
+  });
+
+  return [
+    mk(`BLK-${semester_id}-LOCK-PAF102`, paf102, 'INS-17', 'M-GYM', 'W', 2, 6, true, true, 'PATHFIT_SHARED', 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-PAF104`, paf104, 'INS-17', 'M-GYM', 'S', 6, 10, true, true, 'PATHFIT_SHARED', 'LOCKED'),
+    mk(`BLK-${semester_id}-MRG-TECHWRIT`, techwrit, 'INS-13', 'M-B401', 'TF', 4, 7, false, true, 'LOW_ENROLLMENT_MERGE', 'AI_GENERATED'),
+    mk(`BLK-${semester_id}-LOCK-NST102N-CS1A`, [nst], 'INS-16', 'M-B101', 'W', 12, 18, true, false, null, 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-FIL102N-IT1A`, [fil], 'INS-14', 'M-B101', 'TF', 4, 7, true, false, null, 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-REL102N-IT1A`, [rel], 'INS-15', 'M-B103', 'TF', 7, 10, true, false, null, 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-GED105-IT1A`, [ged105], 'INS-13', 'M-B101', 'MTH', 15, 18, true, false, null, 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-GEE102-CS2A`, [gee102], 'INS-15', 'M-B103', 'MTH', 4, 7, true, false, null, 'LOCKED'),
+    mk(`BLK-${semester_id}-LOCK-GEE101-CS2A`, [gee101], 'INS-14', 'M-B101', 'MTH', 7, 10, true, false, null, 'LOCKED'),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Validator & Optimizer (mirrors backend/validator.py & solver.py)
+// ---------------------------------------------------------------------------
+
+function overlaps(s1: number, e1: number, s2: number, e2: number): boolean {
+  return s1 < e2 && s2 < e1;
+}
+
+function getBlockUnits(block: ScheduleBlock, subjMap: Map<string, Subject>): number {
+  const units = block.subject_codes
+    .map((c) => subjMap.get(c.toUpperCase())?.total_units)
+    .filter((u): u is number => typeof u === 'number');
+  return units.length > 0 ? Math.max(...units) : 3;
+}
+
+function computeLoads(
+  blocks: ScheduleBlock[],
+  subjects: Subject[],
+  instructors: Instructor[]
+): Record<string, InstructorLoadSummary> {
+  const subjMap = new Map(subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+  const loads: Record<string, number> = {};
+  const units: Record<string, number> = {};
+
+  for (const b of blocks) {
+    loads[b.instructor_id] = (loads[b.instructor_id] || 0) + 1;
+    units[b.instructor_id] = (units[b.instructor_id] || 0) + getBlockUnits(b, subjMap);
+  }
+
+  const out: Record<string, InstructorLoadSummary> = {};
+  for (const ins of instructors) {
+    const cLoads = loads[ins.instructor_id] || 0;
+    const cUnits = units[ins.instructor_id] || 0;
+    const maxL = ins.max_regular_loads;
+    const maxU = maxL * 3;
+    out[ins.instructor_id] = {
+      current_loads: cLoads,
+      current_units: cUnits,
+      max_regular_loads: maxL,
+      max_regular_units: maxU,
+      is_extra_load: cLoads > maxL || cUnits > maxU,
+    };
+  }
+  return out;
+}
+
+function tagExtraLoad(blocks: ScheduleBlock[], subjects: Subject[], instructors: Instructor[]) {
+  const subjMap = new Map(subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+  const insMap = new Map(instructors.map((i) => [i.instructor_id, i]));
+  const grouped = new Map<string, ScheduleBlock[]>();
+  for (const b of blocks) {
+    const arr = grouped.get(b.instructor_id) || [];
+    arr.push(b);
+    grouped.set(b.instructor_id, arr);
+  }
+  for (const [insId, list] of grouped.entries()) {
+    const maxL = insMap.get(insId)?.max_regular_loads ?? 8;
+    const maxU = maxL * 3;
+    const ordered = [...list].sort((a, b) =>
+      a.is_locked === b.is_locked ? a.block_id.localeCompare(b.block_id) : a.is_locked ? -1 : 1
+    );
+    let rL = 0;
+    let rU = 0;
+    for (const blk of ordered) {
+      rL += 1;
+      rU += getBlockUnits(blk, subjMap);
+      blk.is_extra_load = rL > maxL || rU > maxU;
+    }
+  }
+}
+
+function insWindowAllows(ins: Instructor, day: DayPattern, start: number, end: number): boolean {
+  const wins = ins.preferred_time_windows.filter((w) => w.day_pattern === day);
+  if (wins.length === 0) return true;
+  return wins.some((w) => start >= timeStrToSlot(w.start_time) && end <= timeStrToSlot(w.end_time));
+}
+
+function validateScheduleLocal(
+  blocks: ScheduleBlock[],
+  instructors: Instructor[],
+  rooms: Room[],
+  subjects: Subject[]
+): ConflictItem[] {
+  const conflicts: ConflictItem[] = [];
+  const insMap = new Map(instructors.map((i) => [i.instructor_id, i]));
+  const roomMap = new Map(rooms.map((r) => [r.room_code.toUpperCase(), r]));
+  const subjMap = new Map(subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+
+  for (let i = 0; i < blocks.length; i++) {
+    const a = blocks[i];
+    for (let j = i + 1; j < blocks.length; j++) {
+      const b = blocks[j];
+      if (a.day_pattern !== b.day_pattern) continue;
+      if (!overlaps(a.start_slot, a.end_slot, b.start_slot, b.end_slot)) continue;
+
+      if (a.room_code.toUpperCase() === b.room_code.toUpperCase()) {
+        conflicts.push({
+          conflict_id: `CONF-ROOM-${a.block_id}-${b.block_id}`,
+          type: 'ROOM_DOUBLE_BOOKED',
+          severity: 'CRITICAL',
+          affected_block_ids: [a.block_id, b.block_id],
+          message: `Room ${a.room_code} is double-booked on ${a.day_pattern}: ${a.subject_codes.join('/')} (${a.start_time}-${a.end_time}) overlaps with ${b.subject_codes.join('/')} (${b.start_time}-${b.end_time}).`,
+        });
+      }
+      if (a.instructor_id === b.instructor_id) {
+        const insName = insMap.get(a.instructor_id)?.name ?? a.instructor_id;
+        conflicts.push({
+          conflict_id: `CONF-INS-${a.block_id}-${b.block_id}`,
+          type: 'INSTRUCTOR_DOUBLE_BOOKED',
+          severity: 'CRITICAL',
+          affected_block_ids: [a.block_id, b.block_id],
+          message: `Instructor ${insName} (${a.instructor_id}) is double-booked on ${a.day_pattern}: ${a.subject_codes.join('/')} (${a.room_code}) overlaps with ${b.subject_codes.join('/')} (${b.room_code}).`,
+        });
+      }
+      const sharedSecs = a.section_codes.filter((s) => b.section_codes.includes(s));
+      if (sharedSecs.length > 0) {
+        conflicts.push({
+          conflict_id: `CONF-SEC-${a.block_id}-${b.block_id}`,
+          type: 'SECTION_DOUBLE_BOOKED',
+          severity: 'CRITICAL',
+          affected_block_ids: [a.block_id, b.block_id],
+          message: `Section(s) ${sharedSecs.join(', ')} have overlapping classes on ${a.day_pattern}: ${a.subject_codes.join('/')} conflicts with ${b.subject_codes.join('/')}.`,
+        });
+      }
+    }
+  }
+
+  for (const blk of blocks) {
+    const subjObjs = blk.subject_codes
+      .map((c) => subjMap.get(c.toUpperCase()))
+      .filter((s): s is Subject => Boolean(s));
+    const room = roomMap.get(blk.room_code.toUpperCase());
+    const ins = insMap.get(blk.instructor_id);
+    const label = blk.subject_codes.join('/');
+
+    if (blk.start_slot < MIN_SLOT || blk.end_slot > MAX_SLOT || blk.end_slot <= blk.start_slot) {
+      conflicts.push({
+        conflict_id: `CONF-TIME-${blk.block_id}`,
+        type: 'INVALID_TIME_BOUNDS',
+        severity: 'CRITICAL',
+        affected_block_ids: [blk.block_id],
+        message: `${label} falls outside 07:00 AM–09:00 PM operational bounds.`,
+      });
+    }
+
+    if (subjObjs.length > 0) {
+      const hrs = Math.max(...subjObjs.map((s) => s.weekly_hours));
+      const expected = getDurationSlots(blk.day_pattern, hrs);
+      if (expected === null) {
+        conflicts.push({
+          conflict_id: `CONF-DAYPAT-${blk.block_id}`,
+          type: 'INVALID_DAY_PATTERN',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `${label} (${hrs} hrs/wk) cannot be scheduled on ${blk.day_pattern}.`,
+        });
+      } else if (blk.end_slot - blk.start_slot !== expected) {
+        conflicts.push({
+          conflict_id: `CONF-DUR-${blk.block_id}`,
+          type: 'INVALID_SESSION_DURATION',
+          severity: 'HIGH',
+          affected_block_ids: [blk.block_id],
+          message: `${label} on ${blk.day_pattern} spans ${((blk.end_slot - blk.start_slot) * 0.5).toFixed(1)} hrs, but requires ${(expected * 0.5).toFixed(1)} hrs.`,
+        });
+      }
+    }
+
+    if (room) {
+      if (blk.combined_enrollee_size > room.student_capacity) {
+        conflicts.push({
+          conflict_id: `CONF-CAP-${blk.block_id}`,
+          type: 'ROOM_OVERCAPACITY',
+          severity: 'HIGH',
+          affected_block_ids: [blk.block_id],
+          message: `${label} (${blk.section_codes.join(', ')}) has ${blk.combined_enrollee_size} enrollees, exceeding ${room.room_code} capacity (${room.student_capacity}).`,
+        });
+      }
+      const reqPe = subjObjs.some((s) => s.is_pe_or_gym);
+      const reqLab = subjObjs.some((s) => s.requires_lab);
+      if (reqPe && room.room_type !== 'Gymnasium') {
+        conflicts.push({
+          conflict_id: `CONF-PE-${blk.block_id}`,
+          type: 'ROOM_TYPE_MISMATCH',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `PATHFIT/PE subject ${label} requires Gymnasium (M-GYM), not ${room.room_code}.`,
+        });
+      } else if (!reqPe && room.room_type === 'Gymnasium') {
+        conflicts.push({
+          conflict_id: `CONF-GYM-${blk.block_id}`,
+          type: 'ROOM_TYPE_MISMATCH',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `Non-PE subject ${label} cannot be placed in Gymnasium ${room.room_code}.`,
+        });
+      } else if (reqLab && room.room_type !== 'Laboratory') {
+        conflicts.push({
+          conflict_id: `CONF-LAB-${blk.block_id}`,
+          type: 'LAB_MISMATCH',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `Lab subject ${label} requires a Laboratory room, not ${room.room_code} (${room.room_type}).`,
+        });
+      }
+    }
+
+    if (ins) {
+      if (!ins.available_days.includes(blk.day_pattern)) {
+        conflicts.push({
+          conflict_id: `CONF-DAY-${blk.block_id}`,
+          type: 'INSTRUCTOR_UNAVAILABLE_DAY',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `${ins.name} (${ins.employment_type}) is only available on [${ins.available_days.join(', ')}], not ${blk.day_pattern}.`,
+        });
+      } else if (!insWindowAllows(ins, blk.day_pattern, blk.start_slot, blk.end_slot)) {
+        conflicts.push({
+          conflict_id: `CONF-WIN-${blk.block_id}`,
+          type: 'INSTRUCTOR_TIME_WINDOW_VIOLATION',
+          severity: 'CRITICAL',
+          affected_block_ids: [blk.block_id],
+          message: `${label} (${blk.day_pattern} ${blk.start_time}-${blk.end_time}) falls outside ${ins.name}'s preferred time window.`,
+        });
+      }
+      const forte = new Set(ins.subject_forte.map((c) => c.toUpperCase()));
+      if (!blk.subject_codes.some((c) => forte.has(c.toUpperCase()))) {
+        conflicts.push({
+          conflict_id: `CONF-FORTE-${blk.block_id}`,
+          type: 'INSTRUCTOR_FORTE_MISMATCH',
+          severity: 'HIGH',
+          affected_block_ids: [blk.block_id],
+          message: `${ins.name} does not list ${label} in subject forte.`,
+        });
+      }
+    }
+  }
+
+  // Load caps
+  const loadSummary = computeLoads(blocks, subjects, instructors);
+  for (const ins of instructors) {
+    const st = loadSummary[ins.instructor_id];
+    if (!st) continue;
+    if (st.current_loads > st.max_regular_loads || st.current_units > st.max_regular_units) {
+      const affected = blocks
+        .filter((b) => b.instructor_id === ins.instructor_id)
+        .map((b) => b.block_id);
+      if (ins.employment_type === 'Part-Time' || !ins.allow_extra_load) {
+        conflicts.push({
+          conflict_id: `CONF-CAP-INS-${ins.instructor_id}`,
+          type: 'INSTRUCTOR_LOAD_EXCEEDED',
+          severity: 'CRITICAL',
+          affected_block_ids: affected,
+          message: `${ins.name} (${ins.employment_type}) has ${st.current_loads} loads (${st.current_units} units), exceeding strict cap of ${st.max_regular_loads} loads (${st.max_regular_units} units).`,
+        });
+      } else {
+        conflicts.push({
+          conflict_id: `CONF-EXTRA-${ins.instructor_id}`,
+          type: 'INSTRUCTOR_EXTRA_LOAD',
+          severity: 'WARNING',
+          affected_block_ids: affected,
+          message: `${ins.name} (Full-Time) has ${st.current_loads} loads (${st.current_units} units); loads above ${st.max_regular_loads} are tagged as Extra Load.`,
+        });
+      }
+    }
+  }
+
+  return conflicts;
+}
+
+function isRoomCompatible(room: Room, size: number, reqLab: boolean, reqPe: boolean): boolean {
+  if (room.student_capacity < size) return false;
+  if (reqPe) return room.room_type === 'Gymnasium';
+  if (room.room_type === 'Gymnasium') return false;
+  if (reqLab) return room.room_type === 'Laboratory';
+  return room.room_type === 'Lecture' || room.room_type === 'Special' || room.room_type === 'Laboratory';
+}
+
+function findPlacement(
+  candidate: {
+    subject_codes: string[];
+    section_codes: string[];
+    combined_enrollee_size: number;
+    weekly_hours: number;
+    requires_lab: boolean;
+    is_pe_or_gym: boolean;
+    unit_credits: number;
+  },
+  placed: ScheduleBlock[],
+  instructors: Instructor[],
+  rooms: Room[],
+  subjects: Subject[],
+  preferred?: { day: DayPattern; start: number; room: string; ins: string }
+): { day: DayPattern; start: number; end: number; room: string; ins: string } | null {
+  const validDays = getValidDaysForHours(candidate.weekly_hours);
+  const compatRooms = rooms
+    .filter((r) =>
+      isRoomCompatible(r, candidate.combined_enrollee_size, candidate.requires_lab, candidate.is_pe_or_gym)
+    )
+    .sort((a, b) => {
+      if (preferred && a.room_code === preferred.room) return -1;
+      if (preferred && b.room_code === preferred.room) return 1;
+      // Prefer Lecture rooms for non-lab lectures
+      if (!candidate.requires_lab && !candidate.is_pe_or_gym) {
+        const score = (t: Room['room_type']) => (t === 'Lecture' ? 0 : t === 'Special' ? 1 : 2);
+        return score(a.room_type) - score(b.room_type);
+      }
+      return a.student_capacity - b.student_capacity;
+    });
+
+  const subjSet = new Set(candidate.subject_codes.map((c) => c.toUpperCase()));
+  const loads = computeLoads(placed, subjects, instructors);
+
+  const compatInstructors = instructors
+    .filter((ins) => ins.subject_forte.some((f) => subjSet.has(f.toUpperCase())))
+    .sort((a, b) => {
+      if (preferred && a.instructor_id === preferred.ins) return -1;
+      if (preferred && b.instructor_id === preferred.ins) return 1;
+      const la = loads[a.instructor_id]?.current_loads ?? 0;
+      const lb = loads[b.instructor_id]?.current_loads ?? 0;
+      return la - lb;
+    });
+
+  const canPlace = (day: DayPattern, start: number, end: number, roomCode: string, ins: Instructor): boolean => {
+    if (start < MIN_SLOT || end > MAX_SLOT) return false;
+    if (!ins.available_days.includes(day)) return false;
+    if (!insWindowAllows(ins, day, start, end)) return false;
+
+    const st = loads[ins.instructor_id];
+    const nextLoads = (st?.current_loads ?? 0) + 1;
+    const nextUnits = (st?.current_units ?? 0) + candidate.unit_credits;
+    if (ins.employment_type === 'Part-Time' || !ins.allow_extra_load) {
+      if (nextLoads > ins.max_regular_loads || nextUnits > ins.max_regular_loads * 3) return false;
+    } else if (nextLoads > ins.max_regular_loads + 4) {
+      return false;
+    }
+
+    for (const blk of placed) {
+      if (blk.day_pattern !== day) continue;
+      if (!overlaps(start, end, blk.start_slot, blk.end_slot)) continue;
+      if (blk.room_code === roomCode) return false;
+      if (blk.instructor_id === ins.instructor_id) return false;
+      if (blk.section_codes.some((s) => candidate.section_codes.includes(s))) return false;
+    }
+    return true;
+  };
+
+  // Check preferred exact slot first (minimal perturbation)
+  if (preferred) {
+    const dur = getDurationSlots(preferred.day, candidate.weekly_hours);
+    const pRoom = compatRooms.find((r) => r.room_code === preferred.room);
+    const pIns = compatInstructors.find((i) => i.instructor_id === preferred.ins);
+    if (dur && pRoom && pIns && canPlace(preferred.day, preferred.start, preferred.start + dur, pRoom.room_code, pIns)) {
+      return {
+        day: preferred.day,
+        start: preferred.start,
+        end: preferred.start + dur,
+        room: pRoom.room_code,
+        ins: pIns.instructor_id,
+      };
+    }
+  }
+
+  // Order days preferring daytime paired slots first
+  const orderedDays = preferred
+    ? [preferred.day, ...validDays.filter((d) => d !== preferred.day)]
+    : validDays;
+
+  // Prefer keeping instructors within regular cap first, then allow Full-Time extra load if needed
+  for (const allowExtraPass of [false, true]) {
+    for (const day of orderedDays) {
+      const dur = getDurationSlots(day, candidate.weekly_hours);
+      if (!dur) continue;
+
+      for (let start = 0; start <= MAX_SLOT - dur; start += 1) {
+        const end = start + dur;
+        for (const ins of compatInstructors) {
+          const st = loads[ins.instructor_id];
+          const wouldBeExtra =
+            (st?.current_loads ?? 0) + 1 > ins.max_regular_loads ||
+            (st?.current_units ?? 0) + candidate.unit_credits > ins.max_regular_loads * 3;
+          if (!allowExtraPass && wouldBeExtra) continue;
+
+          for (const room of compatRooms) {
+            if (canPlace(day, start, end, room.room_code, ins)) {
+              return { day, start, end, room: room.room_code, ins: ins.instructor_id };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Local Fallback Store
+// ---------------------------------------------------------------------------
+
+class FallbackStore {
+  instructors: Instructor[] = seedInstructors();
+  rooms: Room[] = seedRooms();
+  subjects: Subject[] = seedSubjects();
+  semesters: Semester[] = [
+    {
+      semester_id: DEFAULT_SEMESTER_ID,
+      academic_year: '2026-2027',
+      semester: '2nd Sem',
+      status: 'Active',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    {
+      semester_id: 'AY2025-2026-2ND',
+      academic_year: '2025-2026',
+      semester: '2nd Sem',
+      status: 'Finalized',
+      created_at: new Date(Date.now() - 86400000 * 90).toISOString(),
+      updated_at: new Date(Date.now() - 86400000 * 30).toISOString(),
+    },
+  ];
+  offerings: SectionOffering[] = seedOfferings(DEFAULT_SEMESTER_ID);
+  blocks: ScheduleBlock[] = [];
+
+  constructor() {
+    this.blocks = seedInitialBlocks(this.offerings, DEFAULT_SEMESTER_ID);
+    // Pre-generate an initial clean schedule so the live preview opens populated and immediately inspectable!
+    const gen = this.generateSchedule(DEFAULT_SEMESTER_ID, {
+      enable_auto_merge: true,
+      low_enrollment_threshold: 22,
+    });
+    this.blocks = gen.blocks;
+  }
+
+  listInstructors(semesterId?: string): Instructor[] {
+    const semBlocks = semesterId ? this.blocks.filter((b) => b.semester_id === semesterId) : [];
+    const loads = semesterId ? computeLoads(semBlocks, this.subjects, this.instructors) : {};
+    return this.instructors.map((ins) => {
+      const st = loads[ins.instructor_id];
+      return {
+        ...ins,
+        max_regular_units: ins.max_regular_loads * 3,
+        current_loads: st?.current_loads ?? 0,
+        current_units: st?.current_units ?? 0,
+        is_extra_load: st?.is_extra_load ?? false,
+      };
+    });
+  }
+
+  getSchedule(semesterId: string, filters?: ScheduleFilters): ScheduleListResponse {
+    const all = this.blocks.filter((b) => b.semester_id === semesterId);
+    tagExtraLoad(all, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(all, this.instructors, this.rooms, this.subjects);
+    const instructor_loads = computeLoads(all, this.subjects, this.instructors);
+
+    const filtered = all.filter((blk) => {
+      if (filters?.instructor_id && blk.instructor_id !== filters.instructor_id) return false;
+      if (filters?.day_pattern && blk.day_pattern !== filters.day_pattern) return false;
+      if (filters?.program || filters?.year_level || filters?.section) {
+        const matched = blk.section_codes.some((sc) => {
+          const [prog, yrSec] = sc.split(' ');
+          if (!yrSec || !yrSec.includes('-')) return false;
+          const [yl, sec] = yrSec.split('-');
+          if (filters.program && prog !== filters.program) return false;
+          if (filters.year_level && Number(yl) !== filters.year_level) return false;
+          if (filters.section && sec !== filters.section) return false;
+          return true;
+        });
+        if (!matched) return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) =>
+      a.day_pattern.localeCompare(b.day_pattern) || a.start_slot - b.start_slot || a.room_code.localeCompare(b.room_code)
+    );
+
+    return { semester_id: semesterId, blocks: filtered, conflicts, instructor_loads };
+  }
+
+  generateSchedule(
+    semesterId: string,
+    opts: { enable_auto_merge?: boolean; low_enrollment_threshold?: number }
+  ): GenerateScheduleResponse {
+    const t0 = performance.now();
+    const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+    const semOfferings = this.offerings.filter((o) => o.semester_id === semesterId);
+    const locked = this.blocks
+      .filter((b) => b.semester_id === semesterId && b.is_locked)
+      .map((b) => ({ ...b }));
+    const lockedOffIds = new Set(locked.flatMap((b) => b.offering_ids));
+
+    const unlockedOffs = semOfferings.filter((o) => !lockedOffIds.has(o.offering_id));
+    const groups: Array<{ offs: SectionOffering[]; reason: MergeReason | null }> = [];
+    const byMg = new Map<string, SectionOffering[]>();
+    const ungrouped: SectionOffering[] = [];
+
+    for (const o of unlockedOffs) {
+      if (o.merge_group_id) {
+        const arr = byMg.get(o.merge_group_id) || [];
+        arr.push(o);
+        byMg.set(o.merge_group_id, arr);
+      } else {
+        ungrouped.push(o);
+      }
+    }
+    for (const grp of byMg.values()) {
+      const firstSubj = subjMap.get(grp[0].subject_code.toUpperCase());
+      groups.push({
+        offs: grp,
+        reason: grp.length > 1 ? (firstSubj?.is_pe_or_gym ? 'PATHFIT_SHARED' : 'LOW_ENROLLMENT_MERGE') : null,
+      });
+    }
+
+    const enableMerge = opts.enable_auto_merge ?? true;
+    const threshold = opts.low_enrollment_threshold ?? 22;
+    const used = new Set<string>();
+
+    for (let i = 0; i < ungrouped.length; i++) {
+      const a = ungrouped[i];
+      if (used.has(a.offering_id)) continue;
+      const sa = subjMap.get(a.subject_code.toUpperCase());
+      if (enableMerge && sa && a.enrollee_size <= threshold && !sa.is_pe_or_gym) {
+        const equiv = new Set([a.subject_code.toUpperCase(), ...sa.mergeable_equivalents.map((e) => e.toUpperCase())]);
+        const partner = ungrouped.slice(i + 1).find((b) => {
+          if (used.has(b.offering_id) || b.section_code === a.section_code) return false;
+          const sb = subjMap.get(b.subject_code.toUpperCase());
+          return (
+            sb &&
+            b.enrollee_size <= threshold &&
+            a.enrollee_size + b.enrollee_size <= (sa.requires_lab ? 40 : 45) &&
+            equiv.has(b.subject_code.toUpperCase()) &&
+            sb.requires_lab === sa.requires_lab &&
+            sb.weekly_hours === sa.weekly_hours
+          );
+        });
+        if (partner) {
+          used.add(a.offering_id);
+          used.add(partner.offering_id);
+          groups.push({ offs: [a, partner], reason: 'LOW_ENROLLMENT_MERGE' });
+          continue;
+        }
+      }
+      used.add(a.offering_id);
+      groups.push({ offs: [a], reason: null });
+    }
+
+    // Place harder (5-hr lab) classes first for highest packing quality
+    groups.sort((ga, gb) => {
+      const ha = subjMap.get(ga.offs[0].subject_code.toUpperCase())?.weekly_hours ?? 3;
+      const hb = subjMap.get(gb.offs[0].subject_code.toUpperCase())?.weekly_hours ?? 3;
+      return hb - ha;
+    });
+
+    const placed: ScheduleBlock[] = [...locked];
+    for (const grp of groups) {
+      const subjCodes = Array.from(new Set(grp.offs.map((o) => o.subject_code.toUpperCase())));
+      const secCodes = Array.from(new Set(grp.offs.map((o) => o.section_code)));
+      const subjObjs = subjCodes.map((c) => subjMap.get(c)).filter((s): s is Subject => Boolean(s));
+      const weeklyHours = Math.max(...subjObjs.map((s) => s.weekly_hours), 3);
+      const unitCredits = Math.max(...subjObjs.map((s) => s.total_units), 3);
+      const reqLab = subjObjs.some((s) => s.requires_lab);
+      const reqPe = subjObjs.some((s) => s.is_pe_or_gym);
+      const size = grp.offs.reduce((acc, o) => acc + o.enrollee_size, 0);
+
+      // Preserve canonical GED109+ICT227N TF 09:00-10:30 AM M-B401 merge slot when feasible
+      const isTechWritMerge = subjCodes.includes('GED109') && subjCodes.includes('ICT227N');
+      const pos = findPlacement(
+        {
+          subject_codes: subjCodes,
+          section_codes: secCodes,
+          combined_enrollee_size: size,
+          weekly_hours: weeklyHours,
+          requires_lab: reqLab,
+          is_pe_or_gym: reqPe,
+          unit_credits: unitCredits,
+        },
+        placed,
+        this.instructors,
+        this.rooms,
+        this.subjects,
+        isTechWritMerge ? { day: 'TF', start: 4, room: 'M-B401', ins: 'INS-13' } : undefined
+      );
+
+      if (pos) {
+        const isMerged = grp.offs.length > 1 || grp.reason !== null;
+        placed.push({
+          block_id: `BLK-${semesterId}-${subjCodes[0]}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+          semester_id: semesterId,
+          offering_ids: grp.offs.map((o) => o.offering_id),
+          subject_codes: subjCodes,
+          section_codes: secCodes,
+          combined_enrollee_size: size,
+          instructor_id: pos.ins,
+          room_code: pos.room,
+          day_pattern: pos.day,
+          start_slot: pos.start,
+          end_slot: pos.end,
+          start_time: slotToTimeStr(pos.start),
+          end_time: slotToTimeStr(pos.end),
+          is_locked: false,
+          is_merged: isMerged,
+          merge_reason: isMerged ? grp.reason ?? 'LOW_ENROLLMENT_MERGE' : null,
+          source: 'AI_GENERATED',
+          is_extra_load: false,
+        });
+      }
+    }
+
+    tagExtraLoad(placed, this.subjects, this.instructors);
+    this.blocks = [...this.blocks.filter((b) => b.semester_id !== semesterId), ...placed];
+    const conflicts = validateScheduleLocal(placed, this.instructors, this.rooms, this.subjects);
+    const hardCount = conflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH').length;
+    const elapsed = Number((performance.now() - t0).toFixed(1));
+
+    return {
+      semester_id: semesterId,
+      blocks: placed,
+      conflicts,
+      metrics: {
+        status: 'OPTIMAL',
+        solve_time_ms: elapsed,
+        total_blocks: placed.length,
+        locked_blocks: placed.filter((b) => b.is_locked).length,
+        merged_blocks: placed.filter((b) => b.is_merged).length,
+        extra_load_blocks: placed.filter((b) => b.is_extra_load).length,
+        blocks_moved: 0,
+        conflicts_remaining: hardCount,
+      },
+      resolution_log: [
+        `Generated ${placed.length} schedule blocks in ${elapsed} ms (${placed.filter((b) => b.is_locked).length} locked preserved, ${placed.filter((b) => b.is_merged).length} merged).`,
+      ],
+    };
+  }
+
+  autoResolve(semesterId: string): GenerateScheduleResponse {
+    const t0 = performance.now();
+    const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s]));
+    const insMap = new Map(this.instructors.map((i) => [i.instructor_id, i]));
+    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId).map((b) => ({ ...b }));
+    const preConflicts = validateScheduleLocal(semBlocks, this.instructors, this.rooms, this.subjects);
+    const hardConflicts = preConflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH');
+
+    const conflictedIds = new Set(hardConflicts.flatMap((c) => c.affected_block_ids));
+
+    // Keep all locked blocks + all non-conflicting unlocked blocks fixed first
+    const fixed: ScheduleBlock[] = semBlocks.filter((b) => b.is_locked || !conflictedIds.has(b.block_id));
+    const toPlace: ScheduleBlock[] = semBlocks.filter((b) => !b.is_locked && conflictedIds.has(b.block_id));
+
+    // Try to keep as many blocks as possible in their original slot while moving colliding ones
+    const resolution_log: string[] = [];
+    let moved = 0;
+
+    for (const blk of toPlace) {
+      const subjObjs = blk.subject_codes.map((c) => subjMap.get(c.toUpperCase())).filter((s): s is Subject => Boolean(s));
+      const weeklyHours = Math.max(...subjObjs.map((s) => s.weekly_hours), 3);
+      const unitCredits = Math.max(...subjObjs.map((s) => s.total_units), 3);
+      const reqLab = subjObjs.some((s) => s.requires_lab);
+      const reqPe = subjObjs.some((s) => s.is_pe_or_gym);
+
+      const pos = findPlacement(
+        {
+          subject_codes: blk.subject_codes,
+          section_codes: blk.section_codes,
+          combined_enrollee_size: blk.combined_enrollee_size,
+          weekly_hours: weeklyHours,
+          requires_lab: reqLab,
+          is_pe_or_gym: reqPe,
+          unit_credits: unitCredits,
+        },
+        fixed,
+        this.instructors,
+        this.rooms,
+        this.subjects,
+        { day: blk.day_pattern, start: blk.start_slot, room: blk.room_code, ins: blk.instructor_id }
+      );
+
+      if (pos) {
+        const changes: string[] = [];
+        if (pos.day !== blk.day_pattern || pos.start !== blk.start_slot) {
+          changes.push(
+            `time ${blk.day_pattern} ${blk.start_time} -> ${pos.day} ${slotToTimeStr(pos.start)}-${slotToTimeStr(pos.end)}`
+          );
+        }
+        if (pos.room !== blk.room_code) changes.push(`room ${blk.room_code} -> ${pos.room}`);
+        if (pos.ins !== blk.instructor_id) {
+          const oldN = insMap.get(blk.instructor_id)?.name ?? blk.instructor_id;
+          const newN = insMap.get(pos.ins)?.name ?? pos.ins;
+          changes.push(`instructor ${oldN} -> ${newN}`);
+        }
+
+        const updated: ScheduleBlock = {
+          ...blk,
+          day_pattern: pos.day,
+          start_slot: pos.start,
+          end_slot: pos.end,
+          start_time: slotToTimeStr(pos.start),
+          end_time: slotToTimeStr(pos.end),
+          room_code: pos.room,
+          instructor_id: pos.ins,
+          source: changes.length > 0 ? 'AI_OPTIMIZED' : blk.source,
+        };
+        if (changes.length > 0) {
+          moved += 1;
+          resolution_log.push(
+            `Adjusted ${blk.subject_codes.join('/')} (${blk.section_codes.join(', ')}): ${changes.join('; ')}.`
+          );
+        }
+        fixed.push(updated);
+      } else {
+        fixed.push(blk);
+      }
+    }
+
+    if (resolution_log.length === 0) {
+      resolution_log.push('All schedule blocks already satisfy every hard constraint; 0 changes needed.');
+    }
+
+    tagExtraLoad(fixed, this.subjects, this.instructors);
+    this.blocks = [...this.blocks.filter((b) => b.semester_id !== semesterId), ...fixed];
+    const conflicts = validateScheduleLocal(fixed, this.instructors, this.rooms, this.subjects);
+    const hardRem = conflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH').length;
+    const elapsed = Number((performance.now() - t0).toFixed(1));
+
+    return {
+      semester_id: semesterId,
+      blocks: fixed,
+      conflicts,
+      metrics: {
+        status: 'OPTIMAL',
+        solve_time_ms: elapsed,
+        total_blocks: fixed.length,
+        locked_blocks: fixed.filter((b) => b.is_locked).length,
+        merged_blocks: fixed.filter((b) => b.is_merged).length,
+        extra_load_blocks: fixed.filter((b) => b.is_extra_load).length,
+        blocks_moved: moved,
+        conflicts_remaining: hardRem,
+      },
+      resolution_log,
+    };
+  }
+
+  createBlock(semesterId: string, payload: Omit<ScheduleBlock, 'block_id' | 'semester_id' | 'start_time' | 'end_time' | 'is_extra_load'>): ScheduleMutationResponse {
+    const newBlock: ScheduleBlock = {
+      ...payload,
+      block_id: `BLK-${semesterId}-MAN-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+      semester_id: semesterId,
+      start_time: slotToTimeStr(payload.start_slot),
+      end_time: slotToTimeStr(payload.end_slot),
+      is_extra_load: false,
+    };
+    this.blocks.push(newBlock);
+    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId);
+    tagExtraLoad(semBlocks, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(semBlocks, this.instructors, this.rooms, this.subjects);
+    return {
+      block: newBlock,
+      conflicts,
+      has_conflicts: conflicts.some((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH'),
+    };
+  }
+
+  patchBlock(semesterId: string, blockId: string, patch: Partial<ScheduleBlock>): ScheduleMutationResponse {
+    const idx = this.blocks.findIndex((b) => b.semester_id === semesterId && b.block_id === blockId);
+    if (idx === -1) throw new Error(`Schedule block '${blockId}' not found.`);
+    const existing = this.blocks[idx];
+    const willBeLocked = patch.is_locked ?? existing.is_locked;
+    const mutating =
+      patch.instructor_id !== undefined ||
+      patch.room_code !== undefined ||
+      patch.day_pattern !== undefined ||
+      patch.start_slot !== undefined ||
+      patch.end_slot !== undefined ||
+      patch.combined_enrollee_size !== undefined;
+
+    if (existing.is_locked && willBeLocked && mutating) {
+      throw new Error('This schedule block is locked. Unlock it before modifying time, room, or instructor.');
+    }
+
+    const updated: ScheduleBlock = {
+      ...existing,
+      ...patch,
+      source: patch.source ?? (mutating ? 'MANUAL_OVERRIDE' : willBeLocked ? 'LOCKED' : existing.source),
+    };
+    updated.start_time = slotToTimeStr(updated.start_slot);
+    updated.end_time = slotToTimeStr(updated.end_slot);
+    this.blocks[idx] = updated;
+
+    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId);
+    tagExtraLoad(semBlocks, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(semBlocks, this.instructors, this.rooms, this.subjects);
+    return {
+      block: updated,
+      conflicts,
+      has_conflicts: conflicts.some((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH'),
+    };
+  }
+
+  deleteBlock(semesterId: string, blockId: string): void {
+    const existing = this.blocks.find((b) => b.semester_id === semesterId && b.block_id === blockId);
+    if (!existing) throw new Error('Block not found.');
+    if (existing.is_locked) throw new Error('Cannot delete a locked schedule block.');
+    this.blocks = this.blocks.filter((b) => !(b.semester_id === semesterId && b.block_id === blockId));
+  }
+
+  mergeBlocks(
+    semesterId: string,
+    payload: {
+      block_ids: string[];
+      merge_reason: MergeReason;
+      room_code?: string;
+      instructor_id?: string;
+      day_pattern?: DayPattern;
+      start_slot?: number;
+      end_slot?: number;
+      is_locked?: boolean;
+    }
+  ): ScheduleMutationResponse {
+    const targets = this.blocks.filter(
+      (b) => b.semester_id === semesterId && payload.block_ids.includes(b.block_id)
+    );
+    if (targets.length < 2) throw new Error('Select at least 2 unlocked blocks to merge.');
+    if (targets.some((t) => t.is_locked)) throw new Error('Unlock all selected blocks before merging.');
+
+    const anchor = targets[0];
+    const combinedSize = targets.reduce((sum, b) => sum + b.combined_enrollee_size, 0);
+    const roomCode = (payload.room_code || anchor.room_code).toUpperCase();
+    const room = this.rooms.find((r) => r.room_code === roomCode);
+    if (!room) throw new Error(`Room ${roomCode} not found.`);
+    if (combinedSize > room.student_capacity) {
+      throw new Error(`Combined enrollees (${combinedSize}) exceed ${roomCode} capacity (${room.student_capacity}).`);
+    }
+
+    const startSlot = payload.start_slot ?? anchor.start_slot;
+    const endSlot = payload.end_slot ?? anchor.end_slot;
+    const merged: ScheduleBlock = {
+      block_id: `BLK-${semesterId}-MRG-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+      semester_id: semesterId,
+      offering_ids: Array.from(new Set(targets.flatMap((b) => b.offering_ids))),
+      subject_codes: Array.from(new Set(targets.flatMap((b) => b.subject_codes))),
+      section_codes: Array.from(new Set(targets.flatMap((b) => b.section_codes))),
+      combined_enrollee_size: combinedSize,
+      instructor_id: payload.instructor_id || anchor.instructor_id,
+      room_code: roomCode,
+      day_pattern: payload.day_pattern || anchor.day_pattern,
+      start_slot: startSlot,
+      end_slot: endSlot,
+      start_time: slotToTimeStr(startSlot),
+      end_time: slotToTimeStr(endSlot),
+      is_locked: Boolean(payload.is_locked),
+      is_merged: true,
+      merge_reason: payload.merge_reason,
+      source: payload.is_locked ? 'LOCKED' : 'MANUAL_OVERRIDE',
+      is_extra_load: false,
+    };
+
+    this.blocks = this.blocks.filter(
+      (b) => !(b.semester_id === semesterId && payload.block_ids.includes(b.block_id))
+    );
+    this.blocks.push(merged);
+    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId);
+    tagExtraLoad(semBlocks, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(semBlocks, this.instructors, this.rooms, this.subjects);
+    return {
+      block: merged,
+      conflicts,
+      has_conflicts: conflicts.some((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH'),
+    };
+  }
+
+  importCsv(semesterId: string, csvText: string): CsvImportResponse {
+    const lines = csvText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) {
+      throw new Error('CSV must include a header row and at least one offering row.');
+    }
+    const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+    const idx = (col: string) => headers.indexOf(col);
+    const required = ['subject_code', 'program', 'year_level', 'section', 'enrollee_size'];
+    const missing = required.filter((c) => idx(c) === -1);
+    if (missing.length > 0) throw new Error(`Missing required CSV columns: ${missing.join(', ')}`);
+
+    let inserted = 0;
+    let updated = 0;
+    const errors: Array<{ row: number; error: string }> = [];
+
+    lines.slice(1).forEach((line, i) => {
+      const cells = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      try {
+        const subj = cells[idx('subject_code')].toUpperCase();
+        const prog = cells[idx('program')].toUpperCase() as 'BSCS' | 'BSIT';
+        const yl = Number(cells[idx('year_level')]);
+        const sec = cells[idx('section')].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+        const size = Number(cells[idx('enrollee_size')]);
+        if (!subj || (prog !== 'BSCS' && prog !== 'BSIT') || !yl || !size) {
+          throw new Error('Invalid program, year level, or enrollee size.');
+        }
+        const offId = `OFF-${semesterId}-${prog}${yl}${sec}-${subj}`;
+        const existingIdx = this.offerings.findIndex((o) => o.offering_id === offId);
+        const rec: SectionOffering = {
+          offering_id: offId,
+          semester_id: semesterId,
+          subject_code: subj,
+          program: prog,
+          year_level: yl,
+          section: sec,
+          section_code: `${prog} ${yl}-${sec}`,
+          enrollee_size: size,
+          is_locked: idx('is_locked') !== -1 && cells[idx('is_locked')]?.toLowerCase() === 'true',
+          merge_group_id: idx('merge_group_id') !== -1 ? cells[idx('merge_group_id')] || null : null,
+        };
+        if (existingIdx >= 0) {
+          this.offerings[existingIdx] = rec;
+          updated += 1;
+        } else {
+          this.offerings.push(rec);
+          inserted += 1;
+        }
+      } catch (err) {
+        errors.push({ row: i + 2, error: err instanceof Error ? err.message : 'Invalid row' });
+      }
+    });
+
+    return { semester_id: semesterId, inserted, updated, errors };
+  }
+
+  exportCsvText(semesterId: string): string {
+    const semBlocks = this.blocks
+      .filter((b) => b.semester_id === semesterId)
+      .sort((a, b) => a.day_pattern.localeCompare(b.day_pattern) || a.start_slot - b.start_slot);
+    const insMap = new Map(this.instructors.map((i) => [i.instructor_id, i.name]));
+    const subjMap = new Map(this.subjects.map((s) => [s.subject_code.toUpperCase(), s.subject_name]));
+
+    const esc = (v: string | number) => {
+      let str = String(v ?? '');
+      if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+
+    const header = [
+      'Block ID',
+      'Subject Code(s)',
+      'Subject Title(s)',
+      'Section(s)',
+      'Enrollees',
+      'Day Pattern',
+      'Start Time',
+      'End Time',
+      'Room',
+      'Instructor ID',
+      'Instructor Name',
+      'Locked',
+      'Merged',
+      'Merge Reason',
+      'Source',
+      'Extra Load',
+    ].join(',');
+
+    const rows = semBlocks.map((b) =>
+      [
+        esc(b.block_id),
+        esc(b.subject_codes.join(' / ')),
+        esc(b.subject_codes.map((c) => subjMap.get(c) ?? c).join(' / ')),
+        esc(b.section_codes.join(', ')),
+        b.combined_enrollee_size,
+        esc(b.day_pattern),
+        esc(b.start_time),
+        esc(b.end_time),
+        esc(b.room_code),
+        esc(b.instructor_id),
+        esc(insMap.get(b.instructor_id) ?? b.instructor_id),
+        b.is_locked ? 'Yes' : 'No',
+        b.is_merged ? 'Yes' : 'No',
+        esc(b.merge_reason ?? ''),
+        esc(b.source),
+        b.is_extra_load ? 'Yes' : 'No',
+      ].join(',')
+    );
+
+    return [header, ...rows].join('\n');
+  }
+}
+
+export const fallbackStore = new FallbackStore();

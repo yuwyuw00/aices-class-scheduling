@@ -1,0 +1,6 @@
+{
+  "name": "AI-CES v1",
+  "description": "AI-powered Class Schedule Generator and Conflict Resolution System for the College of Computer Studies (BSIT and BSCS).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
