@@ -69,5 +69,14 @@ export function getValidDaysForHours(weeklyHours: number): DayPattern[] {
   return ['MTH', 'TF', 'W', 'S'];
 }
 
+export function formatTime12h(value: string): string {
+  return slotToTimeStr(timeStrToSlot(value));
+}
+
+export function getValidStartSlots(durationSlots: number): number[] {
+  return ALL_START_SLOTS.filter((s) => s + durationSlots <= MAX_SLOT);
+}
+
 export const ALL_START_SLOTS: number[] = Array.from({ length: MAX_SLOT }, (_, i) => i);
 export const ALL_END_SLOTS: number[] = Array.from({ length: MAX_SLOT }, (_, i) => i + 1);
+

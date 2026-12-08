@@ -86,15 +86,15 @@ def _instructor_windows_for_day(
     instructor: dict[str, Any], day_pattern: DayPattern, duration_slots: int
 ) -> list[tuple[int, int]]:
     """Return all valid (start_min, end_max) windows on `day_pattern` wide enough for `duration_slots`."""
-    if day_pattern not in (instructor.get("available_days") or []):
-        return []
-    raw_windows = [
-        w
-        for w in (instructor.get("preferred_time_windows") or [])
-        if w.get("day_pattern") == day_pattern
-    ]
-    if not raw_windows:
+    all_windows = instructor.get("preferred_time_windows") or []
+    if not all_windows:
+        if day_pattern not in (instructor.get("available_days") or []):
+            return []
         return [(MIN_SLOT, MAX_SLOT)] if (MAX_SLOT - MIN_SLOT) >= duration_slots else []
+
+    raw_windows = [w for w in all_windows if w.get("day_pattern") == day_pattern]
+    if not raw_windows:
+        return []
 
     valid: list[tuple[int, int]] = []
     for w in raw_windows:

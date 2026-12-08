@@ -109,19 +109,33 @@ def tag_extra_load_blocks(
 def _instructor_window_allows(
     instructor: dict[str, Any], day_pattern: str, start_slot: int, end_slot: int
 ) -> bool:
-    windows = [
-        w
-        for w in instructor.get("preferred_time_windows", [])
-        if w.get("day_pattern") == day_pattern
-    ]
-    if not windows:
-        return True
-    for w in windows:
+    all_windows = instructor.get("preferred_time_windows") or []
+    if not all_windows:
+        return day_pattern in (instructor.get("available_days") or [])
+    day_windows = [w for w in all_windows if w.get("day_pattern") == day_pattern]
+    if not day_windows:
+        return False
+    for w in day_windows:
         ws = time_str_to_slot(w["start_time"])
         we = time_str_to_slot(w["end_time"])
         if start_slot >= ws and end_slot <= we:
             return True
     return False
+
+
+def _format_instructor_windows(instructor: dict[str, Any], day_pattern: str) -> str:
+    day_windows = [
+        w
+        for w in (instructor.get("preferred_time_windows") or [])
+        if w.get("day_pattern") == day_pattern
+    ]
+    if not day_windows:
+        return "none"
+    return ", ".join(
+        f"{slot_to_time_str(time_str_to_slot(w['start_time']))}-"
+        f"{slot_to_time_str(time_str_to_slot(w['end_time']))}"
+        for w in day_windows
+    )
 
 
 def validate_schedule(
@@ -358,26 +372,28 @@ def validate_schedule(
                 conflicts.append(
                     ConflictItem(
                         conflict_id=f"CONF-AVAIL-DAY-{b_id}",
-                        type="INSTRUCTOR_UNAVAILABLE_DAY",
+                        type="INSTRUCTOR_UNAVAILABLE",
                         severity="CRITICAL",
                         affected_block_ids=[b_id],
                         message=(
-                            f"{ins['name']} ({ins['employment_type']}) is only available on "
-                            f"{ins.get('available_days')}, not {day} ({subj_label})."
+                            f"{ins['name']} ({ins['employment_type']}) is unavailable on {day} "
+                            f"(available days: {', '.join(ins.get('available_days') or [])}; "
+                            f"subject: {subj_label})."
                         ),
                     )
                 )
             elif not _instructor_window_allows(ins, day, start_slot, end_slot):
+                allowed_str = _format_instructor_windows(ins, day)
                 conflicts.append(
                     ConflictItem(
                         conflict_id=f"CONF-AVAIL-WIN-{b_id}",
-                        type="INSTRUCTOR_TIME_WINDOW_VIOLATION",
+                        type="INSTRUCTOR_UNAVAILABLE",
                         severity="CRITICAL",
                         affected_block_ids=[b_id],
                         message=(
                             f"{subj_label} ({day} {slot_to_time_str(start_slot)}-"
                             f"{slot_to_time_str(end_slot)}) falls outside {ins['name']}'s "
-                            f"preferred availability window."
+                            f"available {day} window(s): {allowed_str}."
                         ),
                     )
                 )

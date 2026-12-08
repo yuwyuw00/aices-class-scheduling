@@ -372,9 +372,21 @@ function tagExtraLoad(blocks: ScheduleBlock[], subjects: Subject[], instructors:
 }
 
 function insWindowAllows(ins: Instructor, day: DayPattern, start: number, end: number): boolean {
-  const wins = ins.preferred_time_windows.filter((w) => w.day_pattern === day);
-  if (wins.length === 0) return true;
-  return wins.some((w) => start >= timeStrToSlot(w.start_time) && end <= timeStrToSlot(w.end_time));
+  const allWins = ins.preferred_time_windows || [];
+  if (allWins.length === 0) {
+    return ins.available_days.includes(day);
+  }
+  const dayWins = allWins.filter((w) => w.day_pattern === day);
+  if (dayWins.length === 0) return false;
+  return dayWins.some((w) => start >= timeStrToSlot(w.start_time) && end <= timeStrToSlot(w.end_time));
+}
+
+function formatInstructorDayWindows(ins: Instructor, day: DayPattern): string {
+  const dayWins = (ins.preferred_time_windows || []).filter((w) => w.day_pattern === day);
+  if (dayWins.length === 0) return 'none';
+  return dayWins
+    .map((w) => `${slotToTimeStr(timeStrToSlot(w.start_time))}-${slotToTimeStr(timeStrToSlot(w.end_time))}`)
+    .join(', ');
 }
 
 function validateScheduleLocal(
@@ -510,18 +522,19 @@ function validateScheduleLocal(
       if (!ins.available_days.includes(blk.day_pattern)) {
         conflicts.push({
           conflict_id: `CONF-DAY-${blk.block_id}`,
-          type: 'INSTRUCTOR_UNAVAILABLE_DAY',
+          type: 'INSTRUCTOR_UNAVAILABLE',
           severity: 'CRITICAL',
           affected_block_ids: [blk.block_id],
-          message: `${ins.name} (${ins.employment_type}) is only available on [${ins.available_days.join(', ')}], not ${blk.day_pattern}.`,
+          message: `${ins.name} (${ins.employment_type}) is unavailable on ${blk.day_pattern} (available days: ${ins.available_days.join(', ')}; subject: ${label}).`,
         });
       } else if (!insWindowAllows(ins, blk.day_pattern, blk.start_slot, blk.end_slot)) {
+        const allowed = formatInstructorDayWindows(ins, blk.day_pattern);
         conflicts.push({
           conflict_id: `CONF-WIN-${blk.block_id}`,
-          type: 'INSTRUCTOR_TIME_WINDOW_VIOLATION',
+          type: 'INSTRUCTOR_UNAVAILABLE',
           severity: 'CRITICAL',
           affected_block_ids: [blk.block_id],
-          message: `${label} (${blk.day_pattern} ${blk.start_time}-${blk.end_time}) falls outside ${ins.name}'s preferred time window.`,
+          message: `${label} (${blk.day_pattern} ${blk.start_time}-${blk.end_time}) falls outside ${ins.name}'s available ${blk.day_pattern} window(s): ${allowed}.`,
         });
       }
       const forte = new Set(ins.subject_forte.map((c) => c.toUpperCase()));
@@ -747,6 +760,91 @@ class FallbackStore {
         is_extra_load: st?.is_extra_load ?? false,
       };
     });
+  }
+
+  updateInstructor(instructorId: string, patch: Partial<Instructor>): Instructor {
+    const idx = this.instructors.findIndex((i) => i.instructor_id === instructorId);
+    if (idx === -1) throw new Error(`Instructor '${instructorId}' not found.`);
+
+    const current = this.instructors[idx];
+    const merged: Instructor = {
+      ...current,
+      ...patch,
+      instructor_id: current.instructor_id,
+    };
+
+    if (merged.employment_type === 'Part-Time') {
+      merged.max_regular_loads = Math.min(merged.max_regular_loads, 5);
+      merged.allow_extra_load = false;
+    } else if (merged.max_regular_loads <= 0) {
+      merged.max_regular_loads = 8;
+    }
+
+    if (merged.subject_forte) {
+      merged.subject_forte = Array.from(
+        new Set(merged.subject_forte.map((c) => c.trim().toUpperCase()).filter(Boolean))
+      );
+    }
+
+    const dayOrder: DayPattern[] = ['MTH', 'TF', 'W', 'S'];
+    if (merged.preferred_time_windows && merged.preferred_time_windows.length > 0) {
+      for (const w of merged.preferred_time_windows) {
+        const ws = timeStrToSlot(w.start_time);
+        const we = timeStrToSlot(w.end_time);
+        if (we <= ws) {
+          throw new Error(`Invalid time window on ${w.day_pattern}: end time must be after start time.`);
+        }
+      }
+      const winDays = new Set(merged.preferred_time_windows.map((w) => w.day_pattern));
+      merged.available_days = dayOrder.filter((d) => winDays.has(d));
+    } else {
+      merged.preferred_time_windows = merged.available_days.map((day_pattern) => ({
+        day_pattern,
+        start_time: '07:00',
+        end_time: '21:00',
+      }));
+    }
+
+    this.instructors[idx] = merged;
+    return {
+      ...merged,
+      max_regular_units: merged.max_regular_loads * 3,
+    };
+  }
+
+  updateRoom(roomCode: string, patch: Partial<Room>): Room {
+    const code = roomCode.trim().toUpperCase();
+    const idx = this.rooms.findIndex((r) => r.room_code.toUpperCase() === code);
+    if (idx === -1) throw new Error(`Room '${code}' not found.`);
+    const updated: Room = {
+      ...this.rooms[idx],
+      ...patch,
+      room_code: this.rooms[idx].room_code,
+    };
+    this.rooms[idx] = updated;
+    return { ...updated };
+  }
+
+  updateSubject(subjectCode: string, patch: Partial<Subject>): Subject {
+    const code = subjectCode.trim().toUpperCase();
+    const idx = this.subjects.findIndex((s) => s.subject_code.toUpperCase() === code);
+    if (idx === -1) throw new Error(`Subject '${code}' not found.`);
+    const merged: Subject = {
+      ...this.subjects[idx],
+      ...patch,
+      subject_code: this.subjects[idx].subject_code,
+    };
+    if (merged.lab_units > 0) {
+      merged.requires_lab = true;
+    }
+    if (merged.is_pe_or_gym && merged.requires_lab) {
+      throw new Error('A subject cannot simultaneously require a Laboratory and Gymnasium.');
+    }
+    merged.mergeable_equivalents = Array.from(
+      new Set((merged.mergeable_equivalents || []).map((c) => c.trim().toUpperCase()).filter(Boolean))
+    );
+    this.subjects[idx] = merged;
+    return { ...merged };
   }
 
   getSchedule(semesterId: string, filters?: ScheduleFilters): ScheduleListResponse {

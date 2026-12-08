@@ -348,3 +348,88 @@ def test_part_time_cap_and_full_time_extra_load_tagging():
     assert any(b["is_extra_load"] for b in ft_blocks)
     assert not any(b["is_extra_load"] for b in pt_blocks)
     assert result["metrics"]["conflicts_remaining"] == 0
+
+
+def test_split_availability_windows_and_instructor_unavailable_conflict():
+    rooms = [{"room_code": "M-B101", "room_type": "Lecture", "student_capacity": 45}]
+    subjects = [
+        {
+            "subject_code": "GED105",
+            "subject_name": "Readings in Philippine History",
+            "program": "GED",
+            "lec_units": 3,
+            "lab_units": 0,
+            "total_units": 3,
+            "weekly_hours": 3,
+            "requires_lab": False,
+            "is_pe_or_gym": False,
+            "mergeable_equivalents": [],
+        }
+    ]
+    # Part-Time instructor with split TF windows: 07:00-08:30 AM (slots 0..3) & 07:30-09:00 PM (slots 25..28)
+    instructors = [
+        {
+            "instructor_id": "INS-SPLIT",
+            "name": "Prof. Split Shift",
+            "employment_type": "Part-Time",
+            "max_regular_loads": 5,
+            "allow_extra_load": False,
+            "subject_forte": ["GED105"],
+            "available_days": ["TF"],
+            "preferred_time_windows": [
+                {"day_pattern": "TF", "start_time": "07:00", "end_time": "08:30"},
+                {"day_pattern": "TF", "start_time": "19:30", "end_time": "21:00"},
+            ],
+        }
+    ]
+    offerings = [
+        {
+            "offering_id": "OFF-SPLIT-1",
+            "semester_id": "SEM-SPLIT",
+            "subject_code": "GED105",
+            "program": "BSCS",
+            "year_level": 1,
+            "section": "A",
+            "section_code": "BSCS 1-A",
+            "enrollee_size": 30,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+        {
+            "offering_id": "OFF-SPLIT-2",
+            "semester_id": "SEM-SPLIT",
+            "subject_code": "GED105",
+            "program": "BSCS",
+            "year_level": 1,
+            "section": "B",
+            "section_code": "BSCS 1-B",
+            "enrollee_size": 30,
+            "is_locked": False,
+            "merge_group_id": None,
+        },
+    ]
+
+    result = generate_schedule(
+        semester_id="SEM-SPLIT",
+        offerings=offerings,
+        existing_blocks=[],
+        instructors=instructors,
+        rooms=rooms,
+        subjects=subjects,
+        enable_auto_merge=False,
+        max_time_seconds=10.0,
+    )
+    assert result["metrics"]["conflicts_remaining"] == 0
+    slot_pairs = sorted((b["start_slot"], b["end_slot"]) for b in result["blocks"])
+    assert slot_pairs == [(0, 3), (25, 28)]
+    assert any(b["end_time"] == "09:00 PM" for b in result["blocks"])
+
+    # Manual edit into the unavailable midday gap (12:00 PM - 01:30 PM, slots 10..13) must flag INSTRUCTOR_UNAVAILABLE
+    bad_blocks = copy.deepcopy(result["blocks"])
+    bad_blocks[0]["start_slot"] = 10
+    bad_blocks[0]["end_slot"] = 13
+    bad_blocks[0]["start_time"] = slot_to_time_str(10)
+    bad_blocks[0]["end_time"] = slot_to_time_str(13)
+    conflicts = validate_schedule(bad_blocks, instructors, rooms, subjects)
+    assert any(c.type == "INSTRUCTOR_UNAVAILABLE" for c in conflicts)
+

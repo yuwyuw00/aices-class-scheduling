@@ -187,13 +187,18 @@ class InstructorBase(BaseModel):
         else:
             if self.max_regular_loads <= 0:
                 self.max_regular_loads = 8
-        # Default full operational window for any available day without an explicit window
-        covered_days = {w.day_pattern for w in self.preferred_time_windows}
-        for d in self.available_days:
-            if d not in covered_days:
-                self.preferred_time_windows.append(
-                    TimeWindow(day_pattern=d, start_time="07:00", end_time="21:00")
-                )
+
+        # Keep available_days and preferred_time_windows strictly synchronized.
+        # If explicit windows are provided, available_days is derived from them
+        # in canonical day order; otherwise default 07:00-21:00 windows are created.
+        if self.preferred_time_windows:
+            window_days = {w.day_pattern for w in self.preferred_time_windows}
+            self.available_days = [d for d in VALID_DAY_PATTERNS if d in window_days]
+        else:
+            self.preferred_time_windows = [
+                TimeWindow(day_pattern=d, start_time="07:00", end_time="21:00")
+                for d in self.available_days
+            ]
         return self
 
 
@@ -467,6 +472,14 @@ class ScheduleBlockCreate(BaseModel):
     merge_reason: Optional[MergeReason] = None
     source: BlockSource = "MANUAL_OVERRIDE"
 
+    @model_validator(mode="after")
+    def validate_slot_range(self) -> "ScheduleBlockCreate":
+        if self.end_slot <= self.start_slot:
+            raise ValueError("end_slot must be strictly greater than start_slot.")
+        if self.end_slot > MAX_SLOT:
+            raise ValueError("No class may end after slot 28 (09:00 PM).")
+        return self
+
 
 class ScheduleBlockPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -479,6 +492,16 @@ class ScheduleBlockPatch(BaseModel):
     combined_enrollee_size: Optional[int] = Field(default=None, ge=1, le=500)
     is_locked: Optional[bool] = None
     source: Optional[BlockSource] = None
+
+    @model_validator(mode="after")
+    def validate_partial_slot_range(self) -> "ScheduleBlockPatch":
+        if (
+            self.start_slot is not None
+            and self.end_slot is not None
+            and self.end_slot <= self.start_slot
+        ):
+            raise ValueError("end_slot must be strictly greater than start_slot.")
+        return self
 
 
 class ScheduleBlockResponse(ScheduleBlockBase):

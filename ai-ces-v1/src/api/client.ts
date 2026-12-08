@@ -169,17 +169,7 @@ export const aicesApi = {
     return requestJson(
       `/api/instructors/${encodeURIComponent(instructorId)}`,
       { method: 'PATCH', body: JSON.stringify(patch) },
-      () => {
-        const idx = fallbackStore.instructors.findIndex((i) => i.instructor_id === instructorId);
-        if (idx === -1) throw new Error('Instructor not found.');
-        const merged = { ...fallbackStore.instructors[idx], ...patch };
-        if (merged.employment_type === 'Part-Time') {
-          merged.max_regular_loads = Math.min(merged.max_regular_loads, 5);
-          merged.allow_extra_load = false;
-        }
-        fallbackStore.instructors[idx] = merged;
-        return merged;
-      }
+      () => fallbackStore.updateInstructor(instructorId, patch)
     );
   },
   deleteInstructor(instructorId: string): Promise<void> {
@@ -217,12 +207,7 @@ export const aicesApi = {
     return requestJson(
       `/api/rooms/${encodeURIComponent(roomCode)}`,
       { method: 'PATCH', body: JSON.stringify(patch) },
-      () => {
-        const target = fallbackStore.rooms.find((r) => r.room_code === roomCode.toUpperCase());
-        if (!target) throw new Error('Room not found.');
-        Object.assign(target, patch);
-        return { ...target };
-      }
+      () => fallbackStore.updateRoom(roomCode, patch)
     );
   },
   deleteRoom(roomCode: string): Promise<void> {
@@ -258,12 +243,7 @@ export const aicesApi = {
     return requestJson(
       `/api/subjects/${encodeURIComponent(subjectCode)}`,
       { method: 'PATCH', body: JSON.stringify(patch) },
-      () => {
-        const target = fallbackStore.subjects.find((s) => s.subject_code === subjectCode.toUpperCase());
-        if (!target) throw new Error('Subject not found.');
-        Object.assign(target, patch);
-        return { ...target };
-      }
+      () => fallbackStore.updateSubject(subjectCode, patch)
     );
   },
   deleteSubject(subjectCode: string): Promise<void> {

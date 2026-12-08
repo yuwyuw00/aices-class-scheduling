@@ -23,11 +23,11 @@ import type {
   Subject,
 } from '../types/aices';
 import {
-  ALL_START_SLOTS,
   DAY_PATTERNS,
   MAX_SLOT,
   getDurationSlots,
   getValidDaysForHours,
+  getValidStartSlots,
   slotToTimeStr,
 } from '../utils/slots';
 
@@ -652,7 +652,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
               <div>
                 <label htmlFor="lock-start" className="block text-xs font-medium text-slate-600 mb-1">
-                  Start Time ({(durationSlots * 0.5).toFixed(1)}h)
+                  Time Slot ({(durationSlots * 0.5).toFixed(1)}h · up to {slotToTimeStr(MAX_SLOT)})
                 </label>
                 <select
                   id="lock-start"
@@ -660,7 +660,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   onChange={(e) => setStartSlot(Number(e.target.value))}
                   className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
                 >
-                  {ALL_START_SLOTS.filter((s) => s + durationSlots <= MAX_SLOT).map((s) => (
+                  {getValidStartSlots(durationSlots).map((s) => (
                     <option key={s} value={s}>
                       {slotToTimeStr(s)} – {slotToTimeStr(s + durationSlots)}
                     </option>

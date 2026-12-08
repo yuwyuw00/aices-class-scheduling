@@ -482,6 +482,15 @@ export default function App() {
     [activeSemesterId, refreshSemesterScopedData, showToast]
   );
 
+  const handleUpdateInstructor = useCallback(
+    async (instructorId: string, patch: Partial<Instructor>) => {
+      await aicesApi.updateInstructor(instructorId, patch);
+      await refreshSemesterScopedData(activeSemesterId);
+      showToast('success', `Updated instructor ${patch.name || instructorId}.`);
+    },
+    [activeSemesterId, refreshSemesterScopedData, showToast]
+  );
+
   const handleDeleteInstructor = useCallback(
     async (instructorId: string) => {
       await aicesApi.deleteInstructor(instructorId);
@@ -499,6 +508,17 @@ export default function App() {
       showToast('success', `Added room ${payload.room_code}.`);
     },
     [showToast]
+  );
+
+  const handleUpdateRoom = useCallback(
+    async (roomCode: string, patch: Partial<Room>) => {
+      await aicesApi.updateRoom(roomCode, patch);
+      const updated = await aicesApi.listRooms();
+      setRooms(updated);
+      await refreshSemesterScopedData(activeSemesterId);
+      showToast('success', `Updated room ${roomCode}.`);
+    },
+    [activeSemesterId, refreshSemesterScopedData, showToast]
   );
 
   const handleDeleteRoom = useCallback(
@@ -519,6 +539,17 @@ export default function App() {
       showToast('success', `Added subject ${payload.subject_code}.`);
     },
     [showToast]
+  );
+
+  const handleUpdateSubject = useCallback(
+    async (subjectCode: string, patch: Partial<Subject>) => {
+      await aicesApi.updateSubject(subjectCode, patch);
+      const updated = await aicesApi.listSubjects();
+      setSubjects(updated);
+      await refreshSemesterScopedData(activeSemesterId);
+      showToast('success', `Updated subject ${subjectCode}.`);
+    },
+    [activeSemesterId, refreshSemesterScopedData, showToast]
   );
 
   const handleDeleteSubject = useCallback(
@@ -899,10 +930,13 @@ export default function App() {
                   subjects={subjects}
                   offerings={offerings}
                   onCreateInstructor={handleCreateInstructor}
+                  onUpdateInstructor={handleUpdateInstructor}
                   onDeleteInstructor={handleDeleteInstructor}
                   onCreateRoom={handleCreateRoom}
+                  onUpdateRoom={handleUpdateRoom}
                   onDeleteRoom={handleDeleteRoom}
                   onCreateSubject={handleCreateSubject}
+                  onUpdateSubject={handleUpdateSubject}
                   onDeleteSubject={handleDeleteSubject}
                   onCreateOffering={handleCreateOffering}
                   onDeleteOffering={handleDeleteOffering}

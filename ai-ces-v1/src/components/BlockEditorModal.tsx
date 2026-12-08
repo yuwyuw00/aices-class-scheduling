@@ -14,7 +14,9 @@ import {
   ALL_START_SLOTS,
   DAY_PATTERNS,
   MAX_SLOT,
+  formatTime12h,
   getDurationSlots,
+  getValidStartSlots,
   slotToTimeStr,
 } from '../utils/slots';
 
@@ -89,9 +91,23 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
   const [activeTab, setActiveTab] = useState<'details' | 'merge'>('details');
 
   // Create-only fields
-  const [subjectCode, setSubjectCode] = useState<string>(
-    initialBlock?.subject_codes[0] || subjects[0]?.subject_code || 'CSM121N'
+  const initialSubjectCode =
+    initialBlock?.subject_codes[0] || subjects[0]?.subject_code || 'CSM121N';
+  const initialDay: DayPattern = initialBlock?.day_pattern || prefill?.day_pattern || 'MTH';
+  const initialSubjectObj = subjects.find(
+    (s) => s.subject_code.toUpperCase() === initialSubjectCode.toUpperCase()
   );
+  const initialExpectedDur = initialSubjectObj
+    ? getDurationSlots(initialDay, initialSubjectObj.weekly_hours) ?? 3
+    : 3;
+  const initialClampedStart = initialBlock
+    ? initialBlock.start_slot
+    : Math.min(prefill?.start_slot ?? 4, MAX_SLOT - initialExpectedDur);
+  const initialComputedEnd = initialBlock
+    ? initialBlock.end_slot
+    : Math.min(MAX_SLOT, initialClampedStart + initialExpectedDur);
+
+  const [subjectCode, setSubjectCode] = useState<string>(initialSubjectCode);
   const [program, setProgram] = useState<'BSCS' | 'BSIT'>('BSCS');
   const [yearLevel, setYearLevel] = useState<number>(1);
   const [section, setSection] = useState<'A' | 'B' | 'C'>('A');
@@ -106,17 +122,9 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
   const [roomCode, setRoomCode] = useState<string>(
     initialBlock?.room_code || prefill?.room_code || rooms[0]?.room_code || 'M-B101'
   );
-  const [dayPattern, setDayPattern] = useState<DayPattern>(
-    initialBlock?.day_pattern || prefill?.day_pattern || 'MTH'
-  );
-  const [startSlot, setStartSlot] = useState<number>(
-    initialBlock?.start_slot ?? prefill?.start_slot ?? 4
-  );
-  const [endSlot, setEndSlot] = useState<number>(() => {
-    if (initialBlock) return initialBlock.end_slot;
-    const baseStart = prefill?.start_slot ?? 4;
-    return Math.min(MAX_SLOT, baseStart + 3);
-  });
+  const [dayPattern, setDayPattern] = useState<DayPattern>(initialDay);
+  const [startSlot, setStartSlot] = useState<number>(initialClampedStart);
+  const [endSlot, setEndSlot] = useState<number>(initialComputedEnd);
   const [isLocked, setIsLocked] = useState<boolean>(initialBlock?.is_locked ?? false);
 
   // Merge panel state
@@ -131,7 +139,22 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
     [subjects]
   );
 
+  const activeSubjectObj = subjectsByCode.get(subjectCode.toUpperCase());
+  const expectedDurationSlots = activeSubjectObj
+    ? getDurationSlots(dayPattern, activeSubjectObj.weekly_hours)
+    : null;
+
+  const selectableStartSlots = useMemo(() => {
+    const base =
+      expectedDurationSlots !== null ? getValidStartSlots(expectedDurationSlots) : ALL_START_SLOTS;
+    if (!base.includes(startSlot)) {
+      return [...base, startSlot].sort((a, b) => a - b);
+    }
+    return base;
+  }, [expectedDurationSlots, startSlot]);
+
   const selectedRoom = rooms.find((r) => r.room_code === roomCode);
+  const selectedInstructor = instructors.find((i) => i.instructor_id === instructorId);
   const isLockedExisting = isEdit && Boolean(initialBlock?.is_locked) && isLocked;
 
   const mergeCandidates = useMemo(() => {
@@ -163,6 +186,10 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
     setErrorMsg(null);
     if (endSlot <= startSlot) {
       setErrorMsg('End time must be strictly after start time.');
+      return;
+    }
+    if (endSlot > MAX_SLOT) {
+      setErrorMsg('Classes cannot end later than 09:00 PM.');
       return;
     }
 
@@ -436,6 +463,26 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                     </option>
                   ))}
                 </select>
+                {selectedInstructor && (
+                  <div className="mt-1 text-[11px] font-mono text-slate-500 leading-snug">
+                    {dayPattern} window:{' '}
+                    {(() => {
+                      const dayWins = (selectedInstructor.preferred_time_windows || []).filter(
+                        (w) => w.day_pattern === dayPattern
+                      );
+                      if (dayWins.length === 0) {
+                        return (
+                          <span className="text-rose-700 font-semibold">
+                            Unavailable on {dayPattern}
+                          </span>
+                        );
+                      }
+                      return dayWins
+                        .map((w) => `${formatTime12h(w.start_time)}–${formatTime12h(w.end_time)}`)
+                        .join(', ');
+                    })()}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -507,13 +554,13 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                   value={startSlot}
                   onChange={(e) => {
                     const nextStart = Number(e.target.value);
-                    const curDur = Math.max(1, endSlot - startSlot);
+                    const dur = expectedDurationSlots ?? Math.max(1, endSlot - startSlot);
                     setStartSlot(nextStart);
-                    setEndSlot(Math.min(MAX_SLOT, nextStart + curDur));
+                    setEndSlot(Math.min(MAX_SLOT, nextStart + dur));
                   }}
                   className="w-full px-3 py-2 font-mono bg-white border border-slate-300 rounded-md disabled:opacity-50"
                 >
-                  {ALL_START_SLOTS.map((s) => (
+                  {selectableStartSlots.map((s) => (
                     <option key={s} value={s}>
                       {slotToTimeStr(s)}
                     </option>
@@ -523,7 +570,7 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
 
               <div>
                 <label htmlFor="m-end" className="block font-medium text-slate-700 mb-1">
-                  End Time
+                  End Time (up to {slotToTimeStr(MAX_SLOT)})
                 </label>
                 <select
                   id="m-end"
@@ -532,7 +579,7 @@ export const BlockEditorModal: React.FC<BlockEditorModalProps> = ({
                   onChange={(e) => setEndSlot(Number(e.target.value))}
                   className="w-full px-3 py-2 font-mono bg-white border border-slate-300 rounded-md disabled:opacity-50"
                 >
-                  {ALL_END_SLOTS.filter((s) => s > startSlot).map((s) => (
+                  {ALL_END_SLOTS.filter((s) => s > startSlot && s <= MAX_SLOT).map((s) => (
                     <option key={s} value={s}>
                       {slotToTimeStr(s)}
                     </option>

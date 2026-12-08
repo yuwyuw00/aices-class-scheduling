@@ -445,7 +445,9 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
                       className={`px-3 flex items-start pt-1 text-[11px] font-mono tabular-nums border-b ${
                         slot % 2 === 0
                           ? 'border-slate-200 text-slate-700 font-medium'
-                          : 'border-slate-100 text-slate-400'
+                          : slot === MAX_SLOT - 1
+                            ? 'border-slate-200 text-slate-400'
+                            : 'border-slate-100 text-slate-400'
                       }`}
                     >
                       {slotToTimeStr(slot)}
@@ -476,7 +478,9 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
                           }
                           style={{ height: `${SLOT_ROW_HEIGHT}px` }}
                           className={`block w-full border-b text-left hover:bg-teal-50/40 transition-colors cursor-pointer ${
-                            slot % 2 === 0 ? 'border-slate-200' : 'border-slate-100'
+                            slot % 2 === 0 || slot === MAX_SLOT - 1
+                              ? 'border-slate-200'
+                              : 'border-slate-100'
                           }`}
                         />
                       ))}
@@ -484,10 +488,12 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
                       {/* Positioned Schedule Blocks */}
                       {roomBlocks.map((blk) => {
                         const style = getBlockVisualStyle(blk);
-                        const topPx = blk.start_slot * SLOT_ROW_HEIGHT + 2;
+                        const clampedStart = Math.max(0, Math.min(MAX_SLOT - 1, blk.start_slot));
+                        const clampedEnd = Math.max(clampedStart + 1, Math.min(MAX_SLOT, blk.end_slot));
+                        const topPx = clampedStart * SLOT_ROW_HEIGHT + 2;
                         const heightPx = Math.max(
-                          (blk.end_slot - blk.start_slot) * SLOT_ROW_HEIGHT - 4,
-                          52
+                          (clampedEnd - clampedStart) * SLOT_ROW_HEIGHT - 4,
+                          28
                         );
                         const insName =
                           instructorsById.get(blk.instructor_id)?.name ?? blk.instructor_id;
@@ -557,6 +563,16 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Closing 09:00 PM Tick Row (MAX_SLOT = 28) */}
+              <div className="flex bg-slate-50/60">
+                <div className="w-[104px] shrink-0 px-3 py-1.5 text-[11px] font-mono font-semibold tabular-nums text-slate-700 border-r border-slate-200">
+                  {slotToTimeStr(MAX_SLOT)}
+                </div>
+                <div className="flex-1 px-3 py-1.5 text-[11px] text-slate-400 font-mono">
+                  Operational close · Latest class end time ({slotToTimeStr(MAX_SLOT)})
+                </div>
               </div>
             </div>
           </div>
