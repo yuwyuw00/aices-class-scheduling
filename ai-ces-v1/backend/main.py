@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import math
 import os
 import re
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from dotenv import load_dotenv
@@ -54,6 +56,9 @@ from .models import (
     SubjectCreate,
     SubjectResponse,
     SubjectUpdate,
+    TrashMoveResponse,
+    TrashRestoreResponse,
+    TrashedScheduleSummary,
     get_duration_slots,
     slot_to_time_str,
     utc_now,
@@ -344,11 +349,39 @@ async def delete_subject(subject_code: str):
 # ---------------------------------------------------------------------------
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _strip_mongo_id(doc: dict[str, Any]) -> dict[str, Any]:
+    cleaned = dict(doc)
+    cleaned.pop("_id", None)
+    return cleaned
+
+
 @app.get("/api/semesters", response_model=list[SemesterResponse])
 async def list_semesters():
     db = db_manager.get_db()
     docs = await db["semesters"].find({}).sort("academic_year", -1).to_list(length=None)
-    return [serialize_doc(d) for d in docs]
+    block_counts_raw = await db["schedule_blocks"].aggregate(
+        [{"$group": {"_id": "$semester_id", "count": {"$sum": 1}}}]
+    ).to_list(length=None)
+    offering_counts_raw = await db["section_offerings"].aggregate(
+        [{"$group": {"_id": "$semester_id", "count": {"$sum": 1}}}]
+    ).to_list(length=None)
+    block_counts = {r["_id"]: int(r["count"]) for r in block_counts_raw}
+    offering_counts = {r["_id"]: int(r["count"]) for r in offering_counts_raw}
+
+    results = []
+    for d in docs:
+        item = serialize_doc(d)
+        sid = item["semester_id"]
+        item["block_count"] = block_counts.get(sid, 0)
+        item["offering_count"] = offering_counts.get(sid, 0)
+        results.append(item)
+    return results
 
 
 @app.post("/api/semesters", response_model=SemesterResponse, status_code=status.HTTP_201_CREATED)
@@ -366,7 +399,10 @@ async def create_semester(payload: SemesterCreate):
             detail=f"Semester '{payload.semester_id}' already exists.",
         )
     doc["_id"] = res.inserted_id
-    return serialize_doc(doc)
+    out = serialize_doc(doc)
+    out["block_count"] = 0
+    out["offering_count"] = 0
+    return out
 
 
 @app.patch("/api/semesters/{semester_id}", response_model=SemesterResponse)
@@ -381,17 +417,239 @@ async def update_semester(semester_id: str, payload: SemesterUpdate):
     )
     if not res:
         raise HTTPException(status_code=404, detail=f"Semester '{semester_id}' not found.")
-    return serialize_doc(res)
+    out = serialize_doc(res)
+    out["block_count"] = await db["schedule_blocks"].count_documents({"semester_id": semester_id})
+    out["offering_count"] = await db["section_offerings"].count_documents({"semester_id": semester_id})
+    return out
 
 
-@app.delete("/api/semesters/{semester_id}", status_code=status.HTTP_204_NO_CONTENT)
+@app.delete("/api/semesters/{semester_id}", response_model=TrashMoveResponse)
 async def delete_semester(semester_id: str):
+    """
+    Soft-delete a semester schedule by snapshotting its metadata, section offerings,
+    and schedule blocks into `schedule_trash` for 7 days, then removing it from active
+    collections.
+    """
     db = db_manager.get_db()
-    res = await db["semesters"].delete_one({"semester_id": semester_id})
-    if res.deleted_count == 0:
+    sem_doc = await db["semesters"].find_one({"semester_id": semester_id})
+    if not sem_doc:
         raise HTTPException(status_code=404, detail=f"Semester '{semester_id}' not found.")
+
+    offerings = await db["section_offerings"].find({"semester_id": semester_id}).to_list(length=None)
+    blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+
+    now = utc_now()
+    expires_at = now + timedelta(days=7)
+    trash_id = f"TRASH-{uuid.uuid4().hex[:12].upper()}"
+
+    trash_doc = {
+        "trash_id": trash_id,
+        "semester_id": semester_id,
+        "academic_year": sem_doc["academic_year"],
+        "semester": sem_doc["semester"],
+        "status": sem_doc["status"],
+        "semester_doc": _strip_mongo_id(sem_doc),
+        "offerings": [_strip_mongo_id(o) for o in offerings],
+        "blocks": [_strip_mongo_id(b) for b in blocks],
+        "deleted_at": now,
+        "expires_at": expires_at,
+    }
+
+    await db["schedule_trash"].insert_one(trash_doc)
+    await db["semesters"].delete_one({"semester_id": semester_id})
     await db["section_offerings"].delete_many({"semester_id": semester_id})
     await db["schedule_blocks"].delete_many({"semester_id": semester_id})
+
+    return TrashMoveResponse(
+        trash_id=trash_id,
+        semester_id=semester_id,
+        expires_at=expires_at,
+        message=(
+            f"Moved AY {sem_doc['academic_year']} · {sem_doc['semester']} ({len(blocks)} blocks) "
+            "to Trash. It will be permanently deleted in 7 days unless restored."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Schedule Trash Endpoints (7-Day Retention & Restore)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/trash", response_model=list[TrashedScheduleSummary])
+async def list_trashed_schedules():
+    """Purge expired trash snapshots (`expires_at <= now`) and return active trash items."""
+    db = db_manager.get_db()
+    now = utc_now()
+    await db["schedule_trash"].delete_many({"expires_at": {"$lte": now}})
+
+    docs = await db["schedule_trash"].find({"expires_at": {"$gt": now}}).sort("deleted_at", -1).to_list(length=None)
+    results: list[TrashedScheduleSummary] = []
+    for doc in docs:
+        deleted_at = _ensure_utc(doc["deleted_at"])
+        expires_at = _ensure_utc(doc["expires_at"])
+        remaining_secs = (expires_at - now).total_seconds()
+        if remaining_secs <= 0:
+            continue
+        days_remaining = max(1, math.ceil(remaining_secs / 86400))
+        results.append(
+            TrashedScheduleSummary(
+                trash_id=doc["trash_id"],
+                semester_id=doc["semester_id"],
+                academic_year=doc["academic_year"],
+                semester=doc["semester"],
+                status=doc["status"],
+                deleted_at=deleted_at,
+                expires_at=expires_at,
+                days_remaining=days_remaining,
+                block_count=len(doc.get("blocks") or []),
+                offering_count=len(doc.get("offerings") or []),
+            )
+        )
+    return results
+
+
+@app.post("/api/trash/{trash_id}/restore", response_model=TrashRestoreResponse)
+async def restore_trashed_schedule(
+    trash_id: str,
+    target_semester_id: Optional[str] = Query(default=None),
+):
+    """
+    Restore a trashed schedule snapshot so that it replaces the current active class
+    schedule (`target_semester_id`). If no active target semester exists, restores the
+    original semester document as the active schedule. Removes the entry from `schedule_trash`.
+    """
+    db = db_manager.get_db()
+    now = utc_now()
+    await db["schedule_trash"].delete_many({"expires_at": {"$lte": now}})
+
+    trash_doc = await db["schedule_trash"].find_one({"trash_id": trash_id})
+    if not trash_doc:
+        raise HTTPException(
+            status_code=404,
+            detail="Trashed schedule not found or has already expired.",
+        )
+
+    expires_at = _ensure_utc(trash_doc["expires_at"])
+    if expires_at <= now:
+        await db["schedule_trash"].delete_one({"trash_id": trash_id})
+        raise HTTPException(status_code=410, detail="Trashed schedule has expired and was purged.")
+
+    target_sem_doc = None
+    if target_semester_id:
+        target_sem_doc = await db["semesters"].find_one({"semester_id": target_semester_id})
+
+    restored_from_id = trash_doc["semester_id"]
+    raw_offerings: list[dict[str, Any]] = [
+        _strip_mongo_id(o) for o in (trash_doc.get("offerings") or [])
+    ]
+    raw_blocks: list[dict[str, Any]] = [
+        _strip_mongo_id(b) for b in (trash_doc.get("blocks") or [])
+    ]
+
+    if target_sem_doc is not None:
+        dest_semester_id = target_sem_doc["semester_id"]
+    else:
+        # No active target semester exists — re-create the original semester record
+        dest_semester_id = restored_from_id
+        sem_payload = _strip_mongo_id(trash_doc.get("semester_doc") or {})
+        sem_payload.setdefault("semester_id", dest_semester_id)
+        sem_payload.setdefault("academic_year", trash_doc["academic_year"])
+        sem_payload.setdefault("semester", trash_doc["semester"])
+        sem_payload.setdefault("status", trash_doc["status"])
+        sem_payload["updated_at"] = now
+        sem_payload.setdefault("created_at", now)
+        await db["semesters"].replace_one(
+            {"semester_id": dest_semester_id}, sem_payload, upsert=True
+        )
+        target_sem_doc = await db["semesters"].find_one({"semester_id": dest_semester_id})
+
+    # Re-bind restored offerings & blocks to `dest_semester_id` with collision-free IDs
+    offering_id_map: dict[str, str] = {}
+    prepared_offerings: list[dict[str, Any]] = []
+    for off in raw_offerings:
+        old_oid = off["offering_id"]
+        if dest_semester_id != restored_from_id:
+            suffix = uuid.uuid4().hex[:6].upper()
+            new_oid = f"OFF-{dest_semester_id}-{off['program']}{off['year_level']}{off['section']}-{off['subject_code']}-{suffix}"
+            new_oid = re.sub(r"[^A-Za-z0-9_-]", "", new_oid)[:64]
+        else:
+            new_oid = old_oid
+        offering_id_map[old_oid] = new_oid
+        prepared_offerings.append(
+            {
+                **off,
+                "offering_id": new_oid,
+                "semester_id": dest_semester_id,
+            }
+        )
+
+    prepared_blocks: list[dict[str, Any]] = []
+    for blk in raw_blocks:
+        old_bid = blk["block_id"]
+        if dest_semester_id != restored_from_id:
+            subj_prefix = (blk.get("subject_codes") or ["BLK"])[0]
+            new_bid = f"BLK-{dest_semester_id}-{subj_prefix}-{uuid.uuid4().hex[:8].upper()}"
+            new_bid = re.sub(r"[^A-Za-z0-9_-]", "", new_bid)[:64]
+        else:
+            new_bid = old_bid
+        remapped_offs = [offering_id_map.get(oid, oid) for oid in (blk.get("offering_ids") or [])]
+        prepared_blocks.append(
+            {
+                **blk,
+                "block_id": new_bid,
+                "semester_id": dest_semester_id,
+                "offering_ids": remapped_offs,
+            }
+        )
+
+    instructors, rooms, subjects = await _load_master_data()
+    subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+    ins_by_id = {i["instructor_id"]: i for i in instructors}
+    tag_extra_load_blocks(prepared_blocks, subjects_by_code, ins_by_id)
+    conflicts = validate_schedule(prepared_blocks, instructors, rooms, subjects)
+    hard_conflict_count = sum(1 for c in conflicts if c.severity in ("CRITICAL", "HIGH"))
+
+    # Replace destination active schedule and remove the trash snapshot
+    await db["section_offerings"].delete_many({"semester_id": dest_semester_id})
+    if prepared_offerings:
+        await db["section_offerings"].insert_many([dict(o) for o in prepared_offerings])
+
+    await db["schedule_blocks"].delete_many({"semester_id": dest_semester_id})
+    if prepared_blocks:
+        await db["schedule_blocks"].insert_many([dict(b) for b in prepared_blocks])
+
+    await db["semesters"].update_one(
+        {"semester_id": dest_semester_id},
+        {"$set": {"updated_at": now, "conflict_count": hard_conflict_count}},
+    )
+    await db["schedule_trash"].delete_one({"trash_id": trash_id})
+
+    updated_sem = await db["semesters"].find_one({"semester_id": dest_semester_id})
+    sem_response = serialize_doc(updated_sem or target_sem_doc)
+    sem_response["block_count"] = len(prepared_blocks)
+    sem_response["offering_count"] = len(prepared_offerings)
+
+    return TrashRestoreResponse(
+        semester=SemesterResponse(**sem_response),
+        restored_from_semester_id=restored_from_id,
+        block_count=len(prepared_blocks),
+        offering_count=len(prepared_offerings),
+        conflict_count=hard_conflict_count,
+        message=(
+            f"Restored AY {trash_doc['academic_year']} · {trash_doc['semester']} "
+            f"({len(prepared_blocks)} blocks) onto {dest_semester_id}."
+        ),
+    )
+
+
+@app.delete("/api/trash/{trash_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def permanently_delete_trash(trash_id: str):
+    """Permanently delete a trashed schedule snapshot immediately."""
+    db = db_manager.get_db()
+    res = await db["schedule_trash"].delete_one({"trash_id": trash_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail=f"Trashed schedule '{trash_id}' not found.")
 
 
 # ---------------------------------------------------------------------------

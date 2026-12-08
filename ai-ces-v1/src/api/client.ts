@@ -23,6 +23,9 @@ import type {
   SectionOffering,
   Semester,
   Subject,
+  TrashMoveResponse,
+  TrashRestoreResponse,
+  TrashedSchedule,
 } from '../types/aices';
 import { fallbackStore } from './fallbackEngine';
 
@@ -110,9 +113,9 @@ export async function probeBackendHealth(): Promise<boolean> {
 }
 
 export const aicesApi = {
-  // ---- Semesters ----
+  // ---- Semesters & 7-Day Trash ----
   listSemesters(): Promise<Semester[]> {
-    return requestJson('/api/semesters', undefined, () => [...fallbackStore.semesters]);
+    return requestJson('/api/semesters', undefined, () => fallbackStore.listSemesters());
   },
   createSemester(payload: Omit<Semester, 'id' | 'created_at' | 'updated_at'>): Promise<Semester> {
     return requestJson(
@@ -123,7 +126,13 @@ export const aicesApi = {
           throw new Error(`Semester '${payload.semester_id}' already exists.`);
         }
         const now = new Date().toISOString();
-        const created: Semester = { ...payload, created_at: now, updated_at: now };
+        const created: Semester = {
+          ...payload,
+          block_count: 0,
+          offering_count: 0,
+          created_at: now,
+          updated_at: now,
+        };
         fallbackStore.semesters.unshift(created);
         return created;
       }
@@ -137,8 +146,42 @@ export const aicesApi = {
         const target = fallbackStore.semesters.find((s) => s.semester_id === semesterId);
         if (!target) throw new Error(`Semester '${semesterId}' not found.`);
         Object.assign(target, patch, { updated_at: new Date().toISOString() });
-        return { ...target };
+        return {
+          ...target,
+          block_count: fallbackStore.blocks.filter((b) => b.semester_id === semesterId).length,
+          offering_count: fallbackStore.offerings.filter((o) => o.semester_id === semesterId).length,
+        };
       }
+    );
+  },
+  deleteSemesterToTrash(semesterId: string): Promise<TrashMoveResponse> {
+    return requestJson(
+      `/api/semesters/${encodeURIComponent(semesterId)}`,
+      { method: 'DELETE' },
+      () => fallbackStore.deleteSemesterToTrash(semesterId)
+    );
+  },
+  getTrashedSchedules(): Promise<TrashedSchedule[]> {
+    return requestJson('/api/trash', undefined, () => fallbackStore.getTrashedSchedules());
+  },
+  restoreTrashedSchedule(
+    trashId: string,
+    targetSemesterId?: string
+  ): Promise<TrashRestoreResponse> {
+    const qs = targetSemesterId
+      ? `?target_semester_id=${encodeURIComponent(targetSemesterId)}`
+      : '';
+    return requestJson(
+      `/api/trash/${encodeURIComponent(trashId)}/restore${qs}`,
+      { method: 'POST' },
+      () => fallbackStore.restoreTrashedSchedule(trashId, targetSemesterId)
+    );
+  },
+  permanentlyDeleteTrash(trashId: string): Promise<void> {
+    return requestJson(
+      `/api/trash/${encodeURIComponent(trashId)}`,
+      { method: 'DELETE' },
+      () => fallbackStore.permanentlyDeleteTrash(trashId)
     );
   },
 

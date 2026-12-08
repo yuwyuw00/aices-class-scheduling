@@ -59,6 +59,8 @@ export interface Semester {
   semester: SemesterTerm;
   status: SemesterStatus;
   conflict_count?: number;
+  block_count?: number;
+  offering_count?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -187,4 +189,33 @@ export interface ScheduleFilters {
   section?: string;
   instructor_id?: string;
   day_pattern?: DayPattern;
+}
+
+export interface TrashMoveResponse {
+  trash_id: string;
+  semester_id: string;
+  expires_at: string;
+  message: string;
+}
+
+export interface TrashedSchedule {
+  trash_id: string;
+  semester_id: string;
+  academic_year: string;
+  semester: SemesterTerm;
+  status: SemesterStatus;
+  deleted_at: string;
+  expires_at: string;
+  days_remaining: number;
+  block_count: number;
+  offering_count: number;
+}
+
+export interface TrashRestoreResponse {
+  semester: Semester;
+  restored_from_semester_id: string;
+  block_count: number;
+  offering_count: number;
+  conflict_count: number;
+  message: string;
 }

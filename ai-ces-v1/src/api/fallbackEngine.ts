@@ -24,6 +24,9 @@ import type {
   SectionOffering,
   Semester,
   Subject,
+  TrashMoveResponse,
+  TrashRestoreResponse,
+  TrashedSchedule,
 } from '../types/aices';
 import {
   MAX_SLOT,
@@ -758,6 +761,18 @@ class FallbackStore {
   ];
   offerings: SectionOffering[] = seedOfferings(DEFAULT_SEMESTER_ID);
   blocks: ScheduleBlock[] = [];
+  trash: Array<{
+    trash_id: string;
+    semester_id: string;
+    academic_year: string;
+    semester: Semester['semester'];
+    status: Semester['status'];
+    semester_doc: Semester;
+    offerings: SectionOffering[];
+    blocks: ScheduleBlock[];
+    deleted_at: string;
+    expires_at: string;
+  }> = [];
 
   constructor() {
     this.blocks = seedInitialBlocks(this.offerings, DEFAULT_SEMESTER_ID);
@@ -767,6 +782,192 @@ class FallbackStore {
       low_enrollment_threshold: 22,
     });
     this.blocks = gen.blocks;
+  }
+
+  listSemesters(): Semester[] {
+    return this.semesters.map((s) => ({
+      ...s,
+      block_count: this.blocks.filter((b) => b.semester_id === s.semester_id).length,
+      offering_count: this.offerings.filter((o) => o.semester_id === s.semester_id).length,
+    }));
+  }
+
+  private purgeExpiredTrash(): void {
+    const nowMs = Date.now();
+    this.trash = this.trash.filter((item) => Date.parse(item.expires_at) > nowMs);
+  }
+
+  deleteSemesterToTrash(semesterId: string): TrashMoveResponse {
+    const sem = this.semesters.find((s) => s.semester_id === semesterId);
+    if (!sem) throw new Error(`Semester '${semesterId}' not found.`);
+
+    const semOfferings = this.offerings
+      .filter((o) => o.semester_id === semesterId)
+      .map((o) => ({ ...o }));
+    const semBlocks = this.blocks
+      .filter((b) => b.semester_id === semesterId)
+      .map((b) => ({
+        ...b,
+        offering_ids: [...b.offering_ids],
+        subject_codes: [...b.subject_codes],
+        section_codes: [...b.section_codes],
+      }));
+
+    const nowMs = Date.now();
+    const deletedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + 7 * 86400 * 1000).toISOString();
+    const trashId = `TRASH-${Math.random().toString(36).slice(2, 10).toUpperCase()}${Date.now().toString(36).slice(-4).toUpperCase()}`;
+
+    this.trash.unshift({
+      trash_id: trashId,
+      semester_id: sem.semester_id,
+      academic_year: sem.academic_year,
+      semester: sem.semester,
+      status: sem.status,
+      semester_doc: { ...sem },
+      offerings: semOfferings,
+      blocks: semBlocks,
+      deleted_at: deletedAt,
+      expires_at: expiresAt,
+    });
+
+    this.semesters = this.semesters.filter((s) => s.semester_id !== semesterId);
+    this.offerings = this.offerings.filter((o) => o.semester_id !== semesterId);
+    this.blocks = this.blocks.filter((b) => b.semester_id !== semesterId);
+
+    return {
+      trash_id: trashId,
+      semester_id: semesterId,
+      expires_at: expiresAt,
+      message: `Moved AY ${sem.academic_year} · ${sem.semester} (${semBlocks.length} blocks) to Trash. It will be permanently deleted in 7 days unless restored.`,
+    };
+  }
+
+  getTrashedSchedules(): TrashedSchedule[] {
+    this.purgeExpiredTrash();
+    const nowMs = Date.now();
+    return this.trash
+      .slice()
+      .sort((a, b) => Date.parse(b.deleted_at) - Date.parse(a.deleted_at))
+      .map((item) => {
+        const remainingMs = Math.max(0, Date.parse(item.expires_at) - nowMs);
+        const daysRemaining = Math.max(1, Math.ceil(remainingMs / (86400 * 1000)));
+        return {
+          trash_id: item.trash_id,
+          semester_id: item.semester_id,
+          academic_year: item.academic_year,
+          semester: item.semester,
+          status: item.status,
+          deleted_at: item.deleted_at,
+          expires_at: item.expires_at,
+          days_remaining: daysRemaining,
+          block_count: item.blocks.length,
+          offering_count: item.offerings.length,
+        };
+      });
+  }
+
+  restoreTrashedSchedule(trashId: string, targetSemesterId?: string): TrashRestoreResponse {
+    this.purgeExpiredTrash();
+    const idx = this.trash.findIndex((t) => t.trash_id === trashId);
+    if (idx === -1) {
+      throw new Error('Trashed schedule not found or has already expired.');
+    }
+    const item = this.trash[idx];
+    const nowIso = new Date().toISOString();
+
+    let targetSem = targetSemesterId
+      ? this.semesters.find((s) => s.semester_id === targetSemesterId)
+      : undefined;
+
+    if (!targetSem) {
+      const recreated: Semester = {
+        ...item.semester_doc,
+        semester_id: item.semester_id,
+        academic_year: item.academic_year,
+        semester: item.semester,
+        status: item.status,
+        updated_at: nowIso,
+      };
+      this.semesters.unshift(recreated);
+      targetSem = recreated;
+    }
+
+    const destSemId = targetSem.semester_id;
+    const offeringIdMap = new Map<string, string>();
+    const preparedOfferings: SectionOffering[] = item.offerings.map((off) => {
+      const newOid =
+        destSemId !== item.semester_id
+          ? `OFF-${destSemId}-${off.program}${off.year_level}${off.section}-${off.subject_code}-${Math.random()
+              .toString(36)
+              .slice(2, 8)
+              .toUpperCase()}`.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
+          : off.offering_id;
+      offeringIdMap.set(off.offering_id, newOid);
+      return {
+        ...off,
+        offering_id: newOid,
+        semester_id: destSemId,
+      };
+    });
+
+    const preparedBlocks: ScheduleBlock[] = item.blocks.map((blk) => {
+      const subjPrefix = blk.subject_codes[0] || 'BLK';
+      const newBid =
+        destSemId !== item.semester_id
+          ? `BLK-${destSemId}-${subjPrefix}-${Math.random().toString(36).slice(2, 10).toUpperCase()}`
+              .replace(/[^A-Za-z0-9_-]/g, '')
+              .slice(0, 64)
+          : blk.block_id;
+      return {
+        ...blk,
+        block_id: newBid,
+        semester_id: destSemId,
+        offering_ids: blk.offering_ids.map((oid) => offeringIdMap.get(oid) ?? oid),
+        subject_codes: [...blk.subject_codes],
+        section_codes: [...blk.section_codes],
+      };
+    });
+
+    tagExtraLoad(preparedBlocks, this.subjects, this.instructors);
+    const conflicts = validateScheduleLocal(preparedBlocks, this.instructors, this.rooms, this.subjects);
+    const hardConflicts = conflicts.filter(
+      (c) => c.severity === 'CRITICAL' || c.severity === 'HIGH'
+    ).length;
+
+    this.offerings = [
+      ...this.offerings.filter((o) => o.semester_id !== destSemId),
+      ...preparedOfferings,
+    ];
+    this.blocks = [
+      ...this.blocks.filter((b) => b.semester_id !== destSemId),
+      ...preparedBlocks,
+    ];
+    targetSem.updated_at = nowIso;
+    targetSem.conflict_count = hardConflicts;
+
+    this.trash.splice(idx, 1);
+
+    return {
+      semester: {
+        ...targetSem,
+        block_count: preparedBlocks.length,
+        offering_count: preparedOfferings.length,
+      },
+      restored_from_semester_id: item.semester_id,
+      block_count: preparedBlocks.length,
+      offering_count: preparedOfferings.length,
+      conflict_count: hardConflicts,
+      message: `Restored AY ${item.academic_year} · ${item.semester} (${preparedBlocks.length} blocks) onto ${destSemId}.`,
+    };
+  }
+
+  permanentlyDeleteTrash(trashId: string): void {
+    const before = this.trash.length;
+    this.trash = this.trash.filter((t) => t.trash_id !== trashId);
+    if (this.trash.length === before) {
+      throw new Error(`Trashed schedule '${trashId}' not found.`);
+    }
   }
 
   listInstructors(semesterId?: string): Instructor[] {

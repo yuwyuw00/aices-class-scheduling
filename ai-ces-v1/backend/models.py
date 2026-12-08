@@ -352,6 +352,8 @@ class SemesterResponse(SemesterCreate):
 
     id: Optional[str] = None
     conflict_count: Optional[int] = None
+    block_count: Optional[int] = None
+    offering_count: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -606,4 +608,40 @@ class ScheduleListResponse(BaseModel):
     blocks: list[ScheduleBlockResponse]
     conflicts: list[ConflictItem]
     instructor_loads: dict[str, dict[str, int | bool]]
+
+
+# ---------------------------------------------------------------------------
+# 6. Schedule Trash (7-Day Soft-Delete & Restore)
+# ---------------------------------------------------------------------------
+
+
+class TrashMoveResponse(BaseModel):
+    trash_id: str
+    semester_id: str
+    expires_at: datetime
+    message: str
+
+
+class TrashedScheduleSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    trash_id: str
+    semester_id: str
+    academic_year: str
+    semester: SemesterTerm
+    status: SemesterStatus
+    deleted_at: datetime
+    expires_at: datetime
+    days_remaining: int
+    block_count: int
+    offering_count: int
+
+
+class TrashRestoreResponse(BaseModel):
+    semester: SemesterResponse
+    restored_from_semester_id: str
+    block_count: int
+    offering_count: int
+    conflict_count: int
+    message: str
 

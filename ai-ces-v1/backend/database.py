@@ -91,6 +91,14 @@ class DatabaseManager:
             ]
         )
 
+        await self.db["schedule_trash"].create_indexes(
+            [
+                IndexModel([("trash_id", ASCENDING)], unique=True),
+                IndexModel([("semester_id", ASCENDING)]),
+                IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0),
+            ]
+        )
+
     def get_db(self) -> AsyncIOMotorDatabase:
         if self.db is None:
             raise RuntimeError("Database has not been initialized. Call connect() first.")

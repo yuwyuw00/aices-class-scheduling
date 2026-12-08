@@ -51,6 +51,7 @@ import type {
   SemesterTerm,
   SolverMetrics,
   Subject,
+  TrashedSchedule,
 } from './types/aices';
 import { slotToTimeStr } from './utils/slots';
 
@@ -217,6 +218,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [semesters, setSemesters] = useState<Semester[]>([]);
+  const [trashedSchedules, setTrashedSchedules] = useState<TrashedSchedule[]>([]);
   const [activeSemesterId, setActiveSemesterId] = useState<string>('AY2026-2027-2ND');
   const [selectedDay, setSelectedDay] = useState<DayPattern | 'ALL'>('MTH');
 
@@ -388,31 +390,40 @@ export default function App() {
       setIsInitialLoading(true);
       try {
         await probeBackendHealth();
-        const [semList, roomList, subjList] = await Promise.all([
+        const [semList, roomList, subjList, trashList] = await Promise.all([
           aicesApi.listSemesters(),
           aicesApi.listRooms(),
           aicesApi.listSubjects(),
+          aicesApi.getTrashedSchedules(),
         ]);
         setSemesters(semList);
         setRooms(roomList);
         setSubjects(subjList);
+        setTrashedSchedules(trashList);
 
         const chosenSemester =
           preferredSemesterId && semList.some((s) => s.semester_id === preferredSemesterId)
             ? preferredSemesterId
             : semList.find((s) => s.semester_id === 'AY2026-2027-2ND')?.semester_id ||
               semList[0]?.semester_id ||
-              'AY2026-2027-2ND';
+              '';
 
         setActiveSemesterId(chosenSemester);
-        await refreshSemesterScopedData(chosenSemester);
+        if (chosenSemester) {
+          await refreshSemesterScopedData(chosenSemester);
+        } else {
+          setOfferings([]);
+          setConflicts([]);
+          setInstructorLoads({});
+          resetHistoryWithSnapshot([]);
+        }
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'Failed to load AI-CES data.');
       } finally {
         setIsInitialLoading(false);
       }
     },
-    [refreshSemesterScopedData, showToast]
+    [refreshSemesterScopedData, resetHistoryWithSnapshot, showToast]
   );
 
   useEffect(() => {
@@ -1192,6 +1203,84 @@ export default function App() {
     [showToast]
   );
 
+  const handleDeleteSemesterToTrash = useCallback(
+    async (semesterId: string) => {
+      const res = await aicesApi.deleteSemesterToTrash(semesterId);
+      const [semList, trashList] = await Promise.all([
+        aicesApi.listSemesters(),
+        aicesApi.getTrashedSchedules(),
+      ]);
+      setSemesters(semList);
+      setTrashedSchedules(trashList);
+
+      if (semesterId === activeSemesterId) {
+        setLastMetrics(null);
+        setResolutionLog([]);
+        setResolutionMetrics(null);
+        const nextSem = semList[0];
+        if (nextSem) {
+          setActiveSemesterId(nextSem.semester_id);
+          await refreshSemesterScopedData(nextSem.semester_id);
+        } else {
+          setActiveSemesterId('');
+          setOfferings([]);
+          setConflicts([]);
+          setInstructorLoads({});
+          resetHistoryWithSnapshot([]);
+        }
+      }
+
+      showToast('info', res.message);
+    },
+    [activeSemesterId, refreshSemesterScopedData, resetHistoryWithSnapshot, showToast]
+  );
+
+  const handleRestoreTrashedSchedule = useCallback(
+    async (trashId: string) => {
+      const res = await aicesApi.restoreTrashedSchedule(
+        trashId,
+        activeSemesterId || undefined
+      );
+      const [semList, trashList] = await Promise.all([
+        aicesApi.listSemesters(),
+        aicesApi.getTrashedSchedules(),
+      ]);
+      setSemesters(semList);
+      setTrashedSchedules(trashList);
+      setActiveSemesterId(res.semester.semester_id);
+      setLastMetrics(null);
+      setResolutionLog([]);
+      setResolutionMetrics(null);
+      // Reload active schedule and cleanly discard any prior dirty draft state
+      await refreshSemesterScopedData(res.semester.semester_id);
+      showToast('success', res.message);
+    },
+    [activeSemesterId, refreshSemesterScopedData, showToast]
+  );
+
+  const handlePermanentlyDeleteTrash = useCallback(
+    async (trashId: string) => {
+      await aicesApi.permanentlyDeleteTrash(trashId);
+      const trashList = await aicesApi.getTrashedSchedules();
+      setTrashedSchedules(trashList);
+      showToast('info', 'Trashed schedule permanently deleted.');
+    },
+    [showToast]
+  );
+
+  // Refresh trash counts (and auto-purge expired entries) whenever entering Schedule Library
+  useEffect(() => {
+    if (activeView !== 'library') return;
+    void Promise.all([aicesApi.listSemesters(), aicesApi.getTrashedSchedules()])
+      .then(([semList, trashList]) => {
+        setSemesters(semList);
+        setTrashedSchedules(trashList);
+      })
+      .catch(() => {
+        // ignore transient refresh failure
+      });
+  }, [activeView]);
+
   const navItems: {
     id: ActiveView;
     label: string;
@@ -1271,7 +1360,7 @@ export default function App() {
                 AI-CES <span className="text-teal-700 font-semibold">v1</span>
               </div>
               <div className="text-[11px] text-slate-500 leading-none mt-1 truncate">
-                CCS Schedule Engine
+                CCS Schedule Assistant
               </div>
             </div>
           </button>
@@ -1566,9 +1655,11 @@ export default function App() {
               {activeView === 'library' && (
                 <ScheduleLibraryView
                   semesters={semesters}
+                  trashedSchedules={trashedSchedules}
                   activeSemesterId={activeSemesterId}
                   activeBlockCount={draftBlocks.length}
                   activeConflictCount={hardConflictCount}
+                  hasUnsavedChanges={hasUnsavedChanges}
                   onSelectAndOpen={(semId) => {
                     const action = () => {
                       if (semId !== activeSemesterId) {
@@ -1585,6 +1676,9 @@ export default function App() {
                   onExportCsv={handleExportCsv}
                   onUpdateStatus={handleUpdateSemesterStatus}
                   onCreateSemester={handleCreateSemester}
+                  onDeleteSemesterToTrash={handleDeleteSemesterToTrash}
+                  onRestoreTrashedSchedule={handleRestoreTrashedSchedule}
+                  onPermanentlyDeleteTrash={handlePermanentlyDeleteTrash}
                 />
               )}
             </>
