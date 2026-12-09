@@ -14,30 +14,40 @@ import {
   Download,
   FileSpreadsheet,
   LayoutDashboard,
+  LogOut,
   Menu,
   Play,
   RefreshCw,
   Save,
+  Shield,
   Table2,
+  Users,
   X,
 } from 'lucide-react';
 import {
   API_BASE_URL,
   aicesApi,
+  clearStoredAuthToken,
   getBackendMode,
+  getStoredAuthToken,
   probeBackendHealth,
+  subscribeAuthExpired,
   subscribeBackendMode,
   type BackendMode,
 } from './api/client';
 import { BlockEditorModal } from './components/BlockEditorModal';
 import { ConflictAlertModal } from './components/ConflictAlertModal';
 import { DashboardView } from './components/DashboardView';
+import { InstructorScheduleView } from './components/InstructorScheduleView';
+import { LoginView } from './components/LoginView';
 import { MasterDataView } from './components/MasterDataView';
 import { SaveScheduleModal } from './components/SaveScheduleModal';
 import { ScheduleLibraryView } from './components/ScheduleLibraryView';
 import { ScheduleWorkspace } from './components/ScheduleWorkspace';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
+import { UserManagementView } from './components/UserManagementView';
 import type {
+  AuthUser,
   ConflictItem,
   CsvImportResponse,
   DayPattern,
@@ -56,10 +66,19 @@ import type {
   SolverMetrics,
   Subject,
   TrashedSchedule,
+  UserCreatePayload,
+  UserRole,
+  UserUpdatePayload,
 } from './types/aices';
 import { slotToTimeStr } from './utils/slots';
 
-type ActiveView = 'dashboard' | 'schedule' | 'master' | 'library';
+type ActiveView =
+  | 'dashboard'
+  | 'schedule'
+  | 'master'
+  | 'library'
+  | 'users'
+  | 'instructor_schedule';
 
 interface EditorModalState {
   mode: 'create' | 'edit';
@@ -85,7 +104,32 @@ const VIEW_META: Record<ActiveView, { label: string; breadcrumb: string }> = {
   schedule: { label: 'Schedule Grid', breadcrumb: 'Interactive Schedule Workspace' },
   master: { label: 'Master Data', breadcrumb: 'Master Data Hub' },
   library: { label: 'Schedule Library', breadcrumb: 'Semester Archive & Export' },
+  users: { label: 'User Management', breadcrumb: 'User Accounts & Roles' },
+  instructor_schedule: {
+    label: 'Final Schedules',
+    breadcrumb: 'Finalized Teaching Schedule',
+  },
 };
+
+const ROLE_DISPLAY: Record<UserRole, string> = {
+  ADMIN: 'Admin',
+  MAIN_SCHEDULER: 'Main Scheduler',
+  INSTRUCTOR: 'Instructor',
+};
+
+function getAllowedViews(role: UserRole): ActiveView[] {
+  if (role === 'ADMIN') {
+    return ['dashboard', 'schedule', 'master', 'library', 'users'];
+  }
+  if (role === 'MAIN_SCHEDULER') {
+    return ['dashboard', 'schedule', 'master', 'library'];
+  }
+  return ['instructor_schedule'];
+}
+
+function getDefaultViewForRole(role: UserRole): ActiveView {
+  return role === 'INSTRUCTOR' ? 'instructor_schedule' : 'dashboard';
+}
 
 function cloneBlocks(list: ScheduleBlock[]): ScheduleBlock[] {
   return list.map((b) => ({
@@ -218,12 +262,19 @@ function computeDraftChangeSummary(
 }
 
 export default function App() {
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
   const [activeView, setActiveView] = useState<ActiveView>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const [usersList, setUsersList] = useState<AuthUser[]>([]);
+  const [isLoadingUsers, setIsLoadingUsers] = useState(false);
+
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [trashedSchedules, setTrashedSchedules] = useState<TrashedSchedule[]>([]);
-  const [activeSemesterId, setActiveSemesterId] = useState<string>('AY2026-2027-2ND');
+  const [activeSemesterId, setActiveSemesterId] = useState<string>('');
   const [selectedDay, setSelectedDay] = useState<DayPattern | 'ALL'>('MTH');
 
   const [instructors, setInstructors] = useState<Instructor[]>([]);
@@ -240,7 +291,7 @@ export default function App() {
   const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
   const [instructorLoads, setInstructorLoads] = useState<Record<string, InstructorLoadSummary>>({});
 
-  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [isInitialLoading, setIsInitialLoading] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isResolving, setIsResolving] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
@@ -360,8 +411,79 @@ export default function App() {
     setFuture([]);
   }, []);
 
+  const clearWorkspaceState = useCallback(() => {
+    setSemesters([]);
+    setTrashedSchedules([]);
+    setActiveSemesterId('');
+    setInstructors([]);
+    setRooms([]);
+    setSubjects([]);
+    setOfferings([]);
+    setUsersList([]);
+    setConflicts([]);
+    setInstructorLoads({});
+    setSavedBlocks([]);
+    setDraftBlocks([]);
+    savedBlocksRef.current = [];
+    draftBlocksRef.current = [];
+    setPast([]);
+    setFuture([]);
+    setLastMetrics(null);
+    setResolutionLog([]);
+    setResolutionMetrics(null);
+    setEditorState(null);
+    setConflictModalOpen(false);
+    setSaveModalOpen(false);
+    setPendingNavGuard(null);
+  }, []);
+
+  // Listen for 401 Unauthorized responses and return cleanly to LoginView
+  useEffect(() => {
+    return subscribeAuthExpired(() => {
+      setCurrentUser(null);
+      clearWorkspaceState();
+      setAuthNotice('Your session has expired. Please sign in again.');
+    });
+  }, [clearWorkspaceState]);
+
+  // Restore existing authenticated session on app startup
+  useEffect(() => {
+    let active = true;
+    const bootstrapAuth = async () => {
+      try {
+        await probeBackendHealth();
+        const storedToken = getStoredAuthToken();
+        if (!storedToken) {
+          return;
+        }
+        const user = await aicesApi.getCurrentUser();
+        if (!active) return;
+        setCurrentUser(user);
+        setActiveView(getDefaultViewForRole(user.role));
+      } catch {
+        clearStoredAuthToken();
+        if (active) setCurrentUser(null);
+      } finally {
+        if (active) setIsCheckingAuth(false);
+      }
+    };
+    void bootstrapAuth();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const refreshSemesterScopedData = useCallback(
-    async (semesterId: string) => {
+    async (semesterId: string, roleOverride?: UserRole) => {
+      const effectiveRole = roleOverride ?? currentUser?.role;
+      if (effectiveRole === 'INSTRUCTOR') {
+        const schedRes = await aicesApi.getSchedule(semesterId);
+        resetHistoryWithSnapshot(schedRes.blocks);
+        setConflicts([]);
+        setInstructorLoads(schedRes.instructor_loads);
+        return;
+      }
+
       const [insList, offList, schedRes] = await Promise.all([
         aicesApi.listInstructors(semesterId),
         aicesApi.listOfferings(semesterId),
@@ -373,7 +495,7 @@ export default function App() {
       setConflicts(schedRes.conflicts);
       setInstructorLoads(schedRes.instructor_loads);
     },
-    [resetHistoryWithSnapshot]
+    [currentUser?.role, resetHistoryWithSnapshot]
   );
 
   const refreshMetadataAndRevalidate = useCallback(
@@ -390,20 +512,57 @@ export default function App() {
   );
 
   const loadAllData = useCallback(
-    async (preferredSemesterId?: string) => {
+    async (user: AuthUser, preferredSemesterId?: string) => {
       setIsInitialLoading(true);
       try {
         await probeBackendHealth();
-        const [semList, roomList, subjList, trashList] = await Promise.all([
+
+        if (user.role === 'INSTRUCTOR') {
+          const [rawSemList, roomList, subjList, insList] = await Promise.all([
+            aicesApi.listSemesters(),
+            aicesApi.listRooms(),
+            aicesApi.listSubjects(),
+            aicesApi.listInstructors(),
+          ]);
+          const finalizedSems = rawSemList.filter((s) => s.status === 'Finalized');
+          setSemesters(finalizedSems);
+          setRooms(roomList);
+          setSubjects(subjList);
+          setInstructors(insList);
+          setTrashedSchedules([]);
+          setOfferings([]);
+
+          const chosenSemester =
+            preferredSemesterId &&
+            finalizedSems.some((s) => s.semester_id === preferredSemesterId)
+              ? preferredSemesterId
+              : finalizedSems[0]?.semester_id || '';
+
+          setActiveSemesterId(chosenSemester);
+          if (chosenSemester) {
+            await refreshSemesterScopedData(chosenSemester, 'INSTRUCTOR');
+          } else {
+            setConflicts([]);
+            setInstructorLoads({});
+            resetHistoryWithSnapshot([]);
+          }
+          return;
+        }
+
+        const [semList, roomList, subjList, trashList, maybeUsers] = await Promise.all([
           aicesApi.listSemesters(),
           aicesApi.listRooms(),
           aicesApi.listSubjects(),
           aicesApi.getTrashedSchedules(),
+          user.role === 'ADMIN' ? aicesApi.listUsers() : Promise.resolve<AuthUser[]>([]),
         ]);
         setSemesters(semList);
         setRooms(roomList);
         setSubjects(subjList);
         setTrashedSchedules(trashList);
+        if (user.role === 'ADMIN') {
+          setUsersList(maybeUsers);
+        }
 
         const chosenSemester =
           preferredSemesterId && semList.some((s) => s.semester_id === preferredSemesterId)
@@ -414,7 +573,7 @@ export default function App() {
 
         setActiveSemesterId(chosenSemester);
         if (chosenSemester) {
-          await refreshSemesterScopedData(chosenSemester);
+          await refreshSemesterScopedData(chosenSemester, user.role);
         } else {
           setOfferings([]);
           setConflicts([]);
@@ -431,20 +590,42 @@ export default function App() {
   );
 
   useEffect(() => {
-    void loadAllData();
-  }, [loadAllData]);
+    if (!currentUser) return;
+    void loadAllData(currentUser);
+  }, [currentUser, loadAllData]);
+
+  // ---- Authentication Actions ----
+  const handleLogin = useCallback(async (username: string, password: string) => {
+    const res = await aicesApi.login(username, password);
+    setAuthNotice(null);
+    setActiveView(getDefaultViewForRole(res.user.role));
+    setCurrentUser(res.user);
+  }, []);
+
+  const performLogout = useCallback(async () => {
+    await aicesApi.logout();
+    setCurrentUser(null);
+    clearWorkspaceState();
+    setAuthNotice(null);
+  }, [clearWorkspaceState]);
 
   // ---- Navigation Guard Helper ----
   const guardUnsavedNavigation = useCallback(
     (actionLabel: string, onProceed: () => void) => {
-      if (!hasUnsavedChanges) {
+      if (!hasUnsavedChanges || currentUser?.role === 'INSTRUCTOR') {
         onProceed();
         return;
       }
       setPendingNavGuard({ actionLabel, onProceed });
     },
-    [hasUnsavedChanges]
+    [currentUser?.role, hasUnsavedChanges]
   );
+
+  const handleRequestLogout = useCallback(() => {
+    guardUnsavedNavigation('signing out', () => {
+      void performLogout();
+    });
+  }, [guardUnsavedNavigation, performLogout]);
 
   const performSemesterSwitch = useCallback(
     async (semesterId: string) => {
@@ -473,6 +654,9 @@ export default function App() {
 
   const handleSwitchView = useCallback(
     (nextView: ActiveView, extraAction?: () => void) => {
+      if (!currentUser || !getAllowedViews(currentUser.role).includes(nextView)) {
+        return;
+      }
       if (nextView === activeView) {
         extraAction?.();
         setMobileNavOpen(false);
@@ -484,15 +668,16 @@ export default function App() {
         setMobileNavOpen(false);
       });
     },
-    [activeView, guardUnsavedNavigation]
+    [activeView, currentUser, guardUnsavedNavigation]
   );
 
   const handleReconnectBackend = useCallback(async () => {
+    if (!currentUser) return;
     setIsReconnecting(true);
     try {
       const ok = await probeBackendHealth();
       if (ok) {
-        await loadAllData(activeSemesterId);
+        await loadAllData(currentUser, activeSemesterId);
         showToast('success', `Connected to FastAPI backend at ${API_BASE_URL}.`);
       } else {
         showToast(
@@ -503,7 +688,7 @@ export default function App() {
     } finally {
       setIsReconnecting(false);
     }
-  }, [activeSemesterId, loadAllData, showToast]);
+  }, [activeSemesterId, currentUser, loadAllData, showToast]);
 
   const hardConflictCount = useMemo(
     () => conflicts.filter((c) => c.severity === 'CRITICAL' || c.severity === 'HIGH').length,
@@ -1075,13 +1260,18 @@ export default function App() {
   }, [headerExportOpen]);
 
   const handleExportCsv = useCallback(
-    async (semesterId: string, view: ExportView = 'class_list', dayPattern = 'ALL') => {
+    async (
+      semesterId: string,
+      view: ExportView = 'class_list',
+      dayPattern = 'ALL',
+      instructorId?: string
+    ) => {
       try {
         if (view === 'matrix') {
-          await aicesApi.exportScheduleMatrix(semesterId, dayPattern);
+          await aicesApi.exportScheduleMatrix(semesterId, dayPattern, instructorId);
           showToast('success', `Exported ${semesterId} Schedule Matrix as .XLSX.`);
         } else {
-          await aicesApi.exportScheduleCsv(semesterId, 'class_list', 'ALL');
+          await aicesApi.exportScheduleCsv(semesterId, 'class_list', 'ALL', instructorId);
           showToast('success', `Exported ${semesterId} Class List as .CSV.`);
         }
       } catch (err) {
@@ -1298,55 +1488,148 @@ export default function App() {
     [showToast]
   );
 
-  // Refresh trash counts (and auto-purge expired entries) whenever entering Schedule Library
-  useEffect(() => {
-    if (activeView !== 'library') return;
-    void Promise.all([aicesApi.listSemesters(), aicesApi.getTrashedSchedules()])
-      .then(([semList, trashList]) => {
-        setSemesters(semList);
-        setTrashedSchedules(trashList);
-      })
-      .catch(() => {
-        // ignore transient refresh failure
-      });
-  }, [activeView]);
+  // ---- Admin User Management CRUD ----
+  const refreshUsersList = useCallback(async () => {
+    setIsLoadingUsers(true);
+    try {
+      const list = await aicesApi.listUsers();
+      setUsersList(list);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load user accounts.');
+    } finally {
+      setIsLoadingUsers(false);
+    }
+  }, [showToast]);
 
-  const navItems: {
-    id: ActiveView;
-    label: string;
-    icon: React.ReactNode;
-    counter?: number;
-    hasDraftBadge?: boolean;
-  }[] = [
-    {
-      id: 'dashboard',
-      label: 'Dashboard',
-      icon: <LayoutDashboard className="w-4 h-4 shrink-0" />,
+  const handleCreateUser = useCallback(
+    async (payload: UserCreatePayload) => {
+      const created = await aicesApi.createUser(payload);
+      await refreshUsersList();
+      showToast('success', `Created user account '${created.username}'.`);
     },
-    {
-      id: 'schedule',
-      label: 'Schedule Grid',
-      icon: <CalendarRange className="w-4 h-4 shrink-0" />,
-      counter: hardConflictCount > 0 ? hardConflictCount : undefined,
-      hasDraftBadge: hasUnsavedChanges,
+    [refreshUsersList, showToast]
+  );
+
+  const handleUpdateUser = useCallback(
+    async (userId: string, payload: UserUpdatePayload) => {
+      const updated = await aicesApi.updateUser(userId, payload);
+      await refreshUsersList();
+      if (currentUser && updated.user_id === currentUser.user_id) {
+        setCurrentUser(updated);
+      }
+      showToast('success', `Updated user account '${updated.username}'.`);
     },
-    {
-      id: 'master',
-      label: 'Master Data',
-      icon: <Database className="w-4 h-4 shrink-0" />,
+    [currentUser, refreshUsersList, showToast]
+  );
+
+  const handleDeleteUser = useCallback(
+    async (userId: string) => {
+      await aicesApi.deleteUser(userId);
+      await refreshUsersList();
+      showToast('info', 'User account deleted.');
     },
-    {
-      id: 'library',
-      label: 'Schedule Library',
-      icon: <Archive className="w-4 h-4 shrink-0" />,
-    },
-  ];
+    [refreshUsersList, showToast]
+  );
+
+  // Refresh trash counts when entering Schedule Library; refresh users when entering User Management
+  useEffect(() => {
+    if (!currentUser) return;
+    if (activeView === 'library' && currentUser.role !== 'INSTRUCTOR') {
+      void Promise.all([aicesApi.listSemesters(), aicesApi.getTrashedSchedules()])
+        .then(([semList, trashList]) => {
+          setSemesters(semList);
+          setTrashedSchedules(trashList);
+        })
+        .catch(() => {
+          // ignore transient refresh failure
+        });
+    } else if (activeView === 'users' && currentUser.role === 'ADMIN') {
+      void refreshUsersList();
+    }
+  }, [activeView, currentUser, refreshUsersList]);
+
+  const navItems = useMemo(() => {
+    if (!currentUser) return [];
+    const items: {
+      id: ActiveView;
+      label: string;
+      icon: React.ReactNode;
+      counter?: number;
+      hasDraftBadge?: boolean;
+    }[] = [];
+
+    if (currentUser.role === 'INSTRUCTOR') {
+      items.push({
+        id: 'instructor_schedule',
+        label: 'Final Schedules',
+        icon: <CalendarRange className="w-4 h-4 shrink-0" />,
+      });
+      return items;
+    }
+
+    items.push(
+      {
+        id: 'dashboard',
+        label: 'Dashboard',
+        icon: <LayoutDashboard className="w-4 h-4 shrink-0" />,
+      },
+      {
+        id: 'schedule',
+        label: 'Schedule Grid',
+        icon: <CalendarRange className="w-4 h-4 shrink-0" />,
+        counter: hardConflictCount > 0 ? hardConflictCount : undefined,
+        hasDraftBadge: hasUnsavedChanges,
+      },
+      {
+        id: 'master',
+        label: 'Master Data',
+        icon: <Database className="w-4 h-4 shrink-0" />,
+      },
+      {
+        id: 'library',
+        label: 'Schedule Library',
+        icon: <Archive className="w-4 h-4 shrink-0" />,
+      }
+    );
+
+    if (currentUser.role === 'ADMIN') {
+      items.push({
+        id: 'users',
+        label: 'User Management',
+        icon: <Users className="w-4 h-4 shrink-0" />,
+      });
+    }
+
+    return items;
+  }, [currentUser, hardConflictCount, hasUnsavedChanges]);
 
   const scheduledOfferingCount = useMemo(() => {
     const ids = new Set<string>();
     draftBlocks.forEach((b) => b.offering_ids.forEach((id) => ids.add(id)));
     return ids.size;
   }, [draftBlocks]);
+
+  if (isCheckingAuth) {
+    return (
+      <div className="min-h-screen bg-[#F7F8FA] flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 text-sm text-slate-600 bg-white border border-slate-200 rounded-lg px-5 py-3.5">
+          <RefreshCw className="w-4 h-4 animate-spin text-teal-700" />
+          <span>Verifying AI-CES session...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <LoginView onLogin={handleLogin} sessionMessage={authNotice} />;
+  }
+
+  const isInstructor = currentUser.role === 'INSTRUCTOR';
+  const isAdmin = currentUser.role === 'ADMIN';
+  const canEditSchedules = currentUser.role === 'ADMIN' || currentUser.role === 'MAIN_SCHEDULER';
+  const safeActiveView: ActiveView = getAllowedViews(currentUser.role).includes(activeView)
+    ? activeView
+    : getDefaultViewForRole(currentUser.role);
 
   return (
     <div className="min-h-screen flex bg-[#F7F8FA] text-slate-900">
@@ -1368,7 +1651,7 @@ export default function App() {
         <div className="h-14 px-5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => handleSwitchView('dashboard')}
+            onClick={() => handleSwitchView(getDefaultViewForRole(currentUser.role))}
             className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
           >
             <svg
@@ -1407,7 +1690,7 @@ export default function App() {
         {/* Navigation Links */}
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Main navigation">
           {navItems.map((item) => {
-            const active = activeView === item.id;
+            const active = safeActiveView === item.id;
             return (
               <button
                 key={item.id}
@@ -1440,28 +1723,59 @@ export default function App() {
           })}
         </nav>
 
-        {/* Compact Semester Snapshot Footer */}
-        <div className="px-4 py-3.5 border-t border-slate-200 bg-slate-50/70 space-y-2 text-xs shrink-0">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Active Term Summary
+        {/* Compact Semester Snapshot Footer (Schedulers & Admin) */}
+        {canEditSchedules && (
+          <div className="px-4 py-3 border-t border-slate-200 bg-slate-50/70 space-y-1.5 text-xs shrink-0">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Active Term Summary
+            </div>
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Offerings Covered</span>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {scheduledOfferingCount}/{offerings.length}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Faculty Roster</span>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {instructors.length}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-slate-600">
+              <span>CCS Rooms</span>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {rooms.length}
+              </span>
+            </div>
           </div>
-          <div className="flex items-center justify-between text-slate-600">
-            <span>Offerings Covered</span>
-            <span className="font-mono font-semibold text-slate-900 tabular-nums">
-              {scheduledOfferingCount}/{offerings.length}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-slate-600">
-            <span>Faculty Roster</span>
-            <span className="font-mono font-semibold text-slate-900 tabular-nums">
-              {instructors.length}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-slate-600">
-            <span>CCS Rooms</span>
-            <span className="font-mono font-semibold text-slate-900 tabular-nums">
-              {rooms.length}
-            </span>
+        )}
+
+        {/* Signed-In Account & Logout Footer */}
+        <div className="px-4 py-3 border-t border-slate-200 bg-white shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 truncate">
+                {currentUser.full_name}
+              </div>
+              <div className="mt-1 flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border bg-slate-50 text-slate-700 border-slate-200">
+                  {isAdmin && <Shield className="w-2.5 h-2.5 text-teal-700" />}
+                  {ROLE_DISPLAY[currentUser.role]}
+                </span>
+                <span className="text-[11px] font-mono text-slate-400 truncate">
+                  @{currentUser.username}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleRequestLogout}
+              title="Sign out"
+              aria-label="Sign out"
+              className="p-1.5 text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-md shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </div>
       </aside>
@@ -1485,26 +1799,28 @@ export default function App() {
               </span>
               <span className="hidden sm:inline text-slate-300">/</span>
               <h1 className="font-semibold text-slate-900 truncate">
-                {VIEW_META[activeView].breadcrumb}
+                {VIEW_META[safeActiveView].breadcrumb}
               </h1>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <select
-              aria-label="Active semester"
-              value={activeSemesterId}
-              onChange={(e) => handleSelectSemester(e.target.value)}
-              className="h-9 px-2.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 max-w-[190px]"
-            >
-              {semesters.map((sem) => (
-                <option key={sem.semester_id} value={sem.semester_id}>
-                  AY {sem.academic_year} · {sem.semester}
-                </option>
-              ))}
-            </select>
+            {canEditSchedules && safeActiveView !== 'users' && (
+              <select
+                aria-label="Active semester"
+                value={activeSemesterId}
+                onChange={(e) => handleSelectSemester(e.target.value)}
+                className="h-9 px-2.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 max-w-[190px]"
+              >
+                {semesters.map((sem) => (
+                  <option key={sem.semester_id} value={sem.semester_id}>
+                    AY {sem.academic_year} · {sem.semester}
+                  </option>
+                ))}
+              </select>
+            )}
 
-            {hasUnsavedChanges && activeView !== 'schedule' && (
+            {canEditSchedules && hasUnsavedChanges && safeActiveView !== 'schedule' && (
               <button
                 type="button"
                 onClick={() => setSaveModalOpen(true)}
@@ -1515,7 +1831,7 @@ export default function App() {
               </button>
             )}
 
-            {hardConflictCount > 0 && (
+            {canEditSchedules && hardConflictCount > 0 && safeActiveView !== 'users' && (
               <button
                 type="button"
                 onClick={() => setConflictModalOpen(true)}
@@ -1526,7 +1842,7 @@ export default function App() {
               </button>
             )}
 
-            {activeView === 'library' ? (
+            {canEditSchedules && safeActiveView === 'library' ? (
               <div className="relative" ref={headerExportRef}>
                 <button
                   type="button"
@@ -1586,7 +1902,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-            ) : (
+            ) : canEditSchedules && safeActiveView !== 'users' ? (
               <button
                 type="button"
                 disabled={isGenerating}
@@ -1610,7 +1926,27 @@ export default function App() {
                   </>
                 )}
               </button>
-            )}
+            ) : null}
+
+            {/* Top Header User Badge & Logout */}
+            <div className="hidden md:flex items-center gap-2 pl-2 ml-1 border-l border-slate-200">
+              <div className="text-right leading-tight">
+                <div className="text-xs font-semibold text-slate-800 max-w-[150px] truncate">
+                  {currentUser.full_name}
+                </div>
+                <div className="text-[10px] font-medium text-slate-500">
+                  {ROLE_DISPLAY[currentUser.role]}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRequestLogout}
+                className="h-8 px-2.5 text-xs font-medium text-slate-600 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Logout</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -1650,7 +1986,22 @@ export default function App() {
             </div>
           ) : (
             <>
-              {activeView === 'dashboard' && (
+              {isInstructor && safeActiveView === 'instructor_schedule' && (
+                <InstructorScheduleView
+                  currentUser={currentUser}
+                  finalizedSemesters={semesters}
+                  activeSemesterId={activeSemesterId}
+                  onSelectSemester={handleSelectSemester}
+                  blocks={draftBlocks}
+                  instructors={instructors}
+                  rooms={rooms}
+                  subjects={subjects}
+                  isLoading={isInitialLoading}
+                  onExport={handleExportCsv}
+                />
+              )}
+
+              {canEditSchedules && safeActiveView === 'dashboard' && (
                 <DashboardView
                   semesters={semesters}
                   activeSemesterId={activeSemesterId}
@@ -1676,7 +2027,7 @@ export default function App() {
                 />
               )}
 
-              {activeView === 'schedule' && (
+              {canEditSchedules && safeActiveView === 'schedule' && (
                 <ScheduleWorkspace
                   blocks={draftBlocks}
                   conflicts={conflicts}
@@ -1714,7 +2065,7 @@ export default function App() {
                 />
               )}
 
-              {activeView === 'master' && (
+              {canEditSchedules && safeActiveView === 'master' && (
                 <MasterDataView
                   semesterId={activeSemesterId}
                   instructors={instructors}
@@ -1736,7 +2087,7 @@ export default function App() {
                 />
               )}
 
-              {activeView === 'library' && (
+              {canEditSchedules && safeActiveView === 'library' && (
                 <ScheduleLibraryView
                   semesters={semesters}
                   trashedSchedules={trashedSchedules}
@@ -1765,13 +2116,25 @@ export default function App() {
                   onPermanentlyDeleteTrash={handlePermanentlyDeleteTrash}
                 />
               )}
+
+              {isAdmin && safeActiveView === 'users' && (
+                <UserManagementView
+                  currentUser={currentUser}
+                  users={usersList}
+                  instructors={instructors}
+                  isLoading={isLoadingUsers}
+                  onCreateUser={handleCreateUser}
+                  onUpdateUser={handleUpdateUser}
+                  onDeleteUser={handleDeleteUser}
+                />
+              )}
             </>
           )}
         </main>
       </div>
 
-      {/* Create / Edit / Merge Schedule Block Modal (Draft-Only) */}
-      {editorState && (
+      {/* Create / Edit / Merge Schedule Block Modal (Admin & Main Scheduler Only) */}
+      {canEditSchedules && editorState && (
         <BlockEditorModal
           mode={editorState.mode}
           semesterId={activeSemesterId}
@@ -1790,50 +2153,56 @@ export default function App() {
         />
       )}
 
-      {/* Conflict Alert & AI Auto-Resolve Modal (In-Memory Draft) */}
-      <ConflictAlertModal
-        isOpen={conflictModalOpen}
-        conflicts={conflicts}
-        isResolving={isResolving}
-        resolutionLog={resolutionLog}
-        resolutionMetrics={resolutionMetrics}
-        onClose={() => setConflictModalOpen(false)}
-        onAutoResolve={handleAutoResolve}
-      />
+      {/* Conflict Alert & AI Auto-Resolve Modal (Admin & Main Scheduler Only) */}
+      {canEditSchedules && (
+        <ConflictAlertModal
+          isOpen={conflictModalOpen}
+          conflicts={conflicts}
+          isResolving={isResolving}
+          resolutionLog={resolutionLog}
+          resolutionMetrics={resolutionMetrics}
+          onClose={() => setConflictModalOpen(false)}
+          onAutoResolve={handleAutoResolve}
+        />
+      )}
 
-      {/* Explicit Manual Save Confirmation Modal */}
-      <SaveScheduleModal
-        isOpen={saveModalOpen}
-        semesterId={activeSemesterId}
-        changeSummary={changeSummary}
-        conflicts={conflicts}
-        totalBlocks={draftBlocks.length}
-        isSaving={isSaving}
-        onCancel={() => {
-          afterSaveActionRef.current = null;
-          setSaveModalOpen(false);
-        }}
-        onConfirm={handleConfirmSave}
-      />
+      {/* Explicit Manual Save Confirmation Modal (Admin & Main Scheduler Only) */}
+      {canEditSchedules && (
+        <SaveScheduleModal
+          isOpen={saveModalOpen}
+          semesterId={activeSemesterId}
+          changeSummary={changeSummary}
+          conflicts={conflicts}
+          totalBlocks={draftBlocks.length}
+          isSaving={isSaving}
+          onCancel={() => {
+            afterSaveActionRef.current = null;
+            setSaveModalOpen(false);
+          }}
+          onConfirm={handleConfirmSave}
+        />
+      )}
 
       {/* Unsaved Changes Navigation / Semester Switch Guard Modal */}
-      <UnsavedChangesModal
-        isOpen={Boolean(pendingNavGuard)}
-        actionLabel={pendingNavGuard?.actionLabel ?? 'leaving this view'}
-        pendingChangeCount={changeSummary.totalChanges}
-        onStay={() => setPendingNavGuard(null)}
-        onDiscardAndProceed={() => {
-          const proceed = pendingNavGuard?.onProceed;
-          setPendingNavGuard(null);
-          handleDiscardChanges(true);
-          proceed?.();
-        }}
-        onReviewAndSave={() => {
-          afterSaveActionRef.current = pendingNavGuard?.onProceed ?? null;
-          setPendingNavGuard(null);
-          setSaveModalOpen(true);
-        }}
-      />
+      {canEditSchedules && (
+        <UnsavedChangesModal
+          isOpen={Boolean(pendingNavGuard)}
+          actionLabel={pendingNavGuard?.actionLabel ?? 'leaving this view'}
+          pendingChangeCount={changeSummary.totalChanges}
+          onStay={() => setPendingNavGuard(null)}
+          onDiscardAndProceed={() => {
+            const proceed = pendingNavGuard?.onProceed;
+            setPendingNavGuard(null);
+            handleDiscardChanges(true);
+            proceed?.();
+          }}
+          onReviewAndSave={() => {
+            afterSaveActionRef.current = pendingNavGuard?.onProceed ?? null;
+            setPendingNavGuard(null);
+            setSaveModalOpen(true);
+          }}
+        />
+      )}
 
       {/* Toast Notification */}
       {toast && (

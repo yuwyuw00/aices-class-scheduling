@@ -20,6 +20,7 @@ from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from .auth import hash_password
 from .database import db_manager
 from .models import (
     InstructorCreate,
@@ -733,6 +734,7 @@ async def seed_database(db: AsyncIOMotorDatabase, force: bool = False) -> dict[s
             "semesters",
             "section_offerings",
             "schedule_blocks",
+            "users",
         ):
             await db[coll].delete_many({})
 
@@ -785,7 +787,57 @@ async def seed_database(db: AsyncIOMotorDatabase, force: bool = False) -> dict[s
             {"semester_id": DEFAULT_SEMESTER_ID}
         )
 
+    if await db["users"].count_documents({}) == 0:
+        users = build_seed_users()
+        await db["users"].insert_many(users)
+        counts["users"] = len(users)
+    else:
+        counts["users"] = await db["users"].count_documents({})
+
     return counts
+
+
+def build_seed_users() -> list[dict[str, Any]]:
+    """Default role-based demo accounts seeded once if the `users` collection is empty."""
+    now = utc_now()
+    return [
+        {
+            "user_id": "USR-ADMIN-01",
+            "username": "admin",
+            "full_name": "System Administrator",
+            "email": "admin@columban.edu.ph",
+            "password_hash": hash_password("admin123"),
+            "role": "ADMIN",
+            "linked_instructor_id": None,
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        },
+        {
+            "user_id": "USR-SCHED-01",
+            "username": "scheduler",
+            "full_name": "Dr. Elena Navarro",
+            "email": "scheduler@columban.edu.ph",
+            "password_hash": hash_password("scheduler123"),
+            "role": "MAIN_SCHEDULER",
+            "linked_instructor_id": None,
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        },
+        {
+            "user_id": "USR-INST-01",
+            "username": "instructor",
+            "full_name": "Dr. Ricardo Mendoza",
+            "email": "rmendoza@columban.edu.ph",
+            "password_hash": hash_password("instructor123"),
+            "role": "INSTRUCTOR",
+            "linked_instructor_id": "INS-01",
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        },
+    ]
 
 
 async def _cli_main() -> None:

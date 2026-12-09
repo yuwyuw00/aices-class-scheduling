@@ -8,6 +8,7 @@
  */
 
 import type {
+  AuthUser,
   CsvImportResponse,
   DayPattern,
   ExportView,
@@ -24,9 +25,12 @@ import type {
   SectionOffering,
   Semester,
   Subject,
+  TokenResponse,
   TrashMoveResponse,
   TrashRestoreResponse,
   TrashedSchedule,
+  UserCreatePayload,
+  UserUpdatePayload,
 } from '../types/aices';
 import { fallbackStore } from './fallbackEngine';
 
@@ -34,10 +38,13 @@ export const API_BASE_URL: string = (
   import.meta.env.VITE_API_URL || 'http://localhost:8000'
 ).replace(/\/+$/, '');
 
+const AUTH_TOKEN_STORAGE_KEY = 'aices_auth_token';
+
 export type BackendMode = 'live' | 'fallback';
 
 let currentMode: BackendMode = 'live';
 const listeners = new Set<(mode: BackendMode) => void>();
+const authExpiredListeners = new Set<() => void>();
 
 export function getBackendMode(): BackendMode {
   return currentMode;
@@ -48,6 +55,11 @@ export function subscribeBackendMode(fn: (mode: BackendMode) => void): () => voi
   return () => listeners.delete(fn);
 }
 
+export function subscribeAuthExpired(fn: () => void): () => void {
+  authExpiredListeners.add(fn);
+  return () => authExpiredListeners.delete(fn);
+}
+
 function setBackendMode(mode: BackendMode) {
   if (currentMode !== mode) {
     currentMode = mode;
@@ -55,22 +67,77 @@ function setBackendMode(mode: BackendMode) {
   }
 }
 
+export function getStoredAuthToken(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAuthToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+export function clearStoredAuthToken(): void {
+  setStoredAuthToken(null);
+}
+
+function handleUnauthorized(): void {
+  clearStoredAuthToken();
+  fallbackStore.clearSession();
+  authExpiredListeners.forEach((fn) => fn());
+}
+
+function buildAuthHeaders(extra?: HeadersInit, includeJsonContentType = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const token = getStoredAuthToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  if (extra) {
+    if (extra instanceof Headers) {
+      extra.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(extra)) {
+      extra.forEach(([k, v]) => {
+        headers[k] = v;
+      });
+    } else {
+      Object.assign(headers, extra);
+    }
+  }
+  return headers;
+}
+
 async function requestJson<T>(
   path: string,
   init?: RequestInit,
-  fallbackFn?: () => T
+  fallbackFn?: () => T,
+  options?: { skipAuthRedirect?: boolean }
 ): Promise<T> {
   if (currentMode === 'fallback' && fallbackFn) {
     return fallbackFn();
   }
 
   try {
+    const isFormData = init?.body instanceof FormData;
     const response = await fetch(`${API_BASE_URL}${path}`, {
-      headers: {
-        ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-        ...(init?.headers || {}),
-      },
       ...init,
+      headers: buildAuthHeaders(init?.headers, !isFormData),
     });
 
     if (!response.ok) {
@@ -80,6 +147,9 @@ async function requestJson<T>(
         if (typeof body?.detail === 'string') detail = body.detail;
       } catch {
         // ignore JSON parse failure on non-JSON errors
+      }
+      if (response.status === 401 && !options?.skipAuthRedirect) {
+        handleUnauthorized();
       }
       throw new Error(detail);
     }
@@ -114,6 +184,68 @@ export async function probeBackendHealth(): Promise<boolean> {
 }
 
 export const aicesApi = {
+  // ---- Authentication & User Management (RBAC) ----
+  async login(username: string, password: string): Promise<TokenResponse> {
+    const res = await requestJson<TokenResponse>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      () => fallbackStore.login(username, password),
+      { skipAuthRedirect: true }
+    );
+    setStoredAuthToken(res.access_token);
+    return res;
+  },
+  getCurrentUser(): Promise<AuthUser> {
+    const token = getStoredAuthToken();
+    return requestJson<AuthUser>('/api/auth/me', undefined, () =>
+      fallbackStore.getCurrentUser(token)
+    );
+  },
+  async logout(): Promise<void> {
+    try {
+      await requestJson<{ logged_out: boolean }>(
+        '/api/auth/logout',
+        { method: 'POST' },
+        () => {
+          fallbackStore.clearSession();
+          return { logged_out: true };
+        },
+        { skipAuthRedirect: true }
+      );
+    } catch {
+      // ignore logout network/expiry errors and always clear local session
+    } finally {
+      clearStoredAuthToken();
+      fallbackStore.clearSession();
+    }
+  },
+  listUsers(): Promise<AuthUser[]> {
+    return requestJson('/api/users', undefined, () => fallbackStore.listUsers());
+  },
+  createUser(payload: UserCreatePayload): Promise<AuthUser> {
+    return requestJson(
+      '/api/users',
+      { method: 'POST', body: JSON.stringify(payload) },
+      () => fallbackStore.createUser(payload)
+    );
+  },
+  updateUser(userId: string, payload: UserUpdatePayload): Promise<AuthUser> {
+    return requestJson(
+      `/api/users/${encodeURIComponent(userId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      () => fallbackStore.updateUser(userId, payload)
+    );
+  },
+  deleteUser(userId: string): Promise<void> {
+    return requestJson(
+      `/api/users/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+      () => fallbackStore.deleteUser(userId)
+    );
+  },
   // ---- Semesters & 7-Day Trash ----
   listSemesters(): Promise<Semester[]> {
     return requestJson('/api/semesters', undefined, () => fallbackStore.listSemesters());
@@ -345,9 +477,10 @@ export const aicesApi = {
     try {
       const res = await fetch(
         `${API_BASE_URL}/api/import/offerings-csv?semester_id=${encodeURIComponent(semesterId)}`,
-        { method: 'POST', body: form }
+        { method: 'POST', body: form, headers: buildAuthHeaders() }
       );
       if (!res.ok) {
+        if (res.status === 401) handleUnauthorized();
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.detail || 'CSV import failed.');
       }
@@ -497,7 +630,11 @@ export const aicesApi = {
     );
   },
 
-  async exportScheduleMatrix(semesterId: string, dayPattern = 'ALL'): Promise<void> {
+  async exportScheduleMatrix(
+    semesterId: string,
+    dayPattern = 'ALL',
+    instructorId?: string
+  ): Promise<void> {
     const safeSem = semesterId.replace(/[^A-Za-z0-9_-]/g, '_');
     const filename = `Columban_CCS_Schedule_Matrix_${safeSem}.xlsx`;
     const normalizedDay = (dayPattern || 'ALL').toUpperCase();
@@ -516,7 +653,7 @@ export const aicesApi = {
     };
 
     const downloadFallbackXlsx = () => {
-      const bytes = fallbackStore.exportScheduleMatrixXlsx(semesterId, normalizedDay);
+      const bytes = fallbackStore.exportScheduleMatrixXlsx(semesterId, normalizedDay, instructorId);
       const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
       triggerBlobDownload(new Blob([buffer], { type: xlsxMime }));
     };
@@ -530,12 +667,15 @@ export const aicesApi = {
       view: 'matrix',
       day_pattern: normalizedDay,
     });
+    if (instructorId) params.set('instructor_id', instructorId);
 
     try {
       const res = await fetch(
-        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`
+        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`,
+        { headers: buildAuthHeaders() }
       );
       if (!res.ok) {
+        if (res.status === 401) handleUnauthorized();
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.detail || 'Excel Schedule Matrix export failed.');
       }
@@ -555,10 +695,11 @@ export const aicesApi = {
   async exportScheduleCsv(
     semesterId: string,
     view: ExportView = 'class_list',
-    dayPattern = 'ALL'
+    dayPattern = 'ALL',
+    instructorId?: string
   ): Promise<void> {
     if (view === 'matrix') {
-      return this.exportScheduleMatrix(semesterId, dayPattern);
+      return this.exportScheduleMatrix(semesterId, dayPattern, instructorId);
     }
 
     const safeSem = semesterId.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -578,17 +719,20 @@ export const aicesApi = {
     };
 
     if (currentMode === 'fallback') {
-      triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL'));
+      triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL', instructorId));
       return;
     }
 
     const params = new URLSearchParams({ view: 'class_list', format: 'csv' });
+    if (instructorId) params.set('instructor_id', instructorId);
 
     try {
       const res = await fetch(
-        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`
+        `${API_BASE_URL}/api/schedules/${encodeURIComponent(semesterId)}/export?${params.toString()}`,
+        { headers: buildAuthHeaders() }
       );
       if (!res.ok) {
+        if (res.status === 401) handleUnauthorized();
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.detail || 'CSV export failed.');
       }
@@ -598,7 +742,7 @@ export const aicesApi = {
     } catch (err) {
       if (err instanceof TypeError) {
         setBackendMode('fallback');
-        triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL'));
+        triggerDownload(fallbackStore.exportCsvText(semesterId, 'class_list', 'ALL', instructorId));
         return;
       }
       throw err;

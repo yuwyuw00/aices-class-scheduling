@@ -99,6 +99,15 @@ class DatabaseManager:
             ]
         )
 
+        await self.db["users"].create_indexes(
+            [
+                IndexModel([("user_id", ASCENDING)], unique=True),
+                IndexModel([("username", ASCENDING)], unique=True),
+                IndexModel([("email", ASCENDING)], unique=True),
+                IndexModel([("role", ASCENDING)]),
+            ]
+        )
+
     def get_db(self) -> AsyncIOMotorDatabase:
         if self.db is None:
             raise RuntimeError("Database has not been initialized. Call connect() first.")

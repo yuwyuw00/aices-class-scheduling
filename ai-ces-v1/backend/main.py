@@ -19,11 +19,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pymongo.errors import DuplicateKeyError
 
+from .auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_roles,
+    serialize_user,
+    verify_password,
+)
 from .database import db_manager, serialize_doc
 from .models import (
     MAX_SLOT,
@@ -37,6 +45,7 @@ from .models import (
     InstructorCreate,
     InstructorResponse,
     InstructorUpdate,
+    LoginRequest,
     MergeBlocksRequest,
     RoomCreate,
     RoomResponse,
@@ -60,9 +69,13 @@ from .models import (
     SubjectCreate,
     SubjectResponse,
     SubjectUpdate,
+    TokenResponse,
     TrashMoveResponse,
     TrashRestoreResponse,
     TrashedScheduleSummary,
+    UserCreate,
+    UserResponse,
+    UserUpdate,
     get_duration_slots,
     infer_subject_area,
     slot_to_compact_time_str,
@@ -174,8 +187,195 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok", "service": "ai-ces-v1-backend"}
 
 
+# ---------------------------------------------------------------------------
+# Authentication & User Management (RBAC)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/auth/login", response_model=TokenResponse)
+async def login(payload: LoginRequest):
+    db = db_manager.get_db()
+    user_doc = await db["users"].find_one({"username": payload.username})
+    if not user_doc or not verify_password(payload.password, str(user_doc.get("password_hash") or "")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not user_doc.get("is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is deactivated. Contact your system administrator.",
+        )
+    token, expire_minutes = create_access_token(user_doc)
+    return TokenResponse(
+        access_token=token,
+        expires_in_minutes=expire_minutes,
+        user=UserResponse(**serialize_user(user_doc)),
+    )
+
+
+@app.get("/api/auth/me", response_model=UserResponse)
+async def get_me(current_user: dict[str, Any] = Depends(get_current_user)):
+    return UserResponse(**current_user)
+
+
+@app.post("/api/auth/logout")
+async def logout(_current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, bool]:
+    return {"logged_out": True}
+
+
+@app.get("/api/users", response_model=list[UserResponse])
+async def list_users(
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN")),
+):
+    db = db_manager.get_db()
+    docs = await db["users"].find({}).sort([("role", 1), ("username", 1)]).to_list(length=None)
+    return [serialize_user(d) for d in docs]
+
+
+@app.post("/api/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+async def create_user(
+    payload: UserCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN")),
+):
+    db = db_manager.get_db()
+    if payload.role == "INSTRUCTOR" and payload.linked_instructor_id:
+        ins = await db["instructors"].find_one({"instructor_id": payload.linked_instructor_id})
+        if not ins:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Instructor '{payload.linked_instructor_id}' not found in Master Data.",
+            )
+
+    now = utc_now()
+    user_doc = {
+        "user_id": f"USR-{uuid.uuid4().hex[:8].upper()}",
+        "username": payload.username,
+        "full_name": payload.full_name,
+        "email": payload.email,
+        "password_hash": hash_password(payload.password),
+        "role": payload.role,
+        "linked_instructor_id": payload.linked_instructor_id if payload.role == "INSTRUCTOR" else None,
+        "is_active": payload.is_active,
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        res = await db["users"].insert_one(user_doc)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A user with that username or email already exists.",
+        )
+    user_doc["_id"] = res.inserted_id
+    return serialize_user(user_doc)
+
+
+@app.patch("/api/users/{user_id}", response_model=UserResponse)
+async def update_user(
+    user_id: str,
+    payload: UserUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN")),
+):
+    db = db_manager.get_db()
+    existing = await db["users"].find_one({"user_id": user_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"User '{user_id}' not found.")
+
+    raw_updates = payload.model_dump(exclude_unset=True)
+    if not raw_updates:
+        raise HTTPException(status_code=400, detail="No update fields supplied.")
+
+    next_role = raw_updates.get("role", existing["role"])
+    next_active = raw_updates.get("is_active", existing.get("is_active", True))
+
+    # Prevent deactivating or demoting the last active ADMIN
+    was_active_admin = existing.get("role") == "ADMIN" and bool(existing.get("is_active", True))
+    will_be_active_admin = next_role == "ADMIN" and bool(next_active)
+    if was_active_admin and not will_be_active_admin:
+        active_admin_count = await db["users"].count_documents({"role": "ADMIN", "is_active": True})
+        if active_admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or deactivate the last active Administrator account.",
+            )
+
+    updates: dict[str, Any] = {}
+    if "full_name" in raw_updates and raw_updates["full_name"] is not None:
+        updates["full_name"] = raw_updates["full_name"]
+    if "email" in raw_updates and raw_updates["email"] is not None:
+        updates["email"] = raw_updates["email"]
+    if "role" in raw_updates and raw_updates["role"] is not None:
+        updates["role"] = raw_updates["role"]
+    if "is_active" in raw_updates and raw_updates["is_active"] is not None:
+        updates["is_active"] = bool(raw_updates["is_active"])
+    if "password" in raw_updates and raw_updates["password"]:
+        updates["password_hash"] = hash_password(raw_updates["password"])
+
+    if next_role != "INSTRUCTOR":
+        updates["linked_instructor_id"] = None
+    elif "linked_instructor_id" in raw_updates:
+        linked_id = raw_updates["linked_instructor_id"]
+        if linked_id:
+            ins = await db["instructors"].find_one({"instructor_id": linked_id})
+            if not ins:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Instructor '{linked_id}' not found in Master Data.",
+                )
+        updates["linked_instructor_id"] = linked_id
+
+    updates["updated_at"] = utc_now()
+    try:
+        updated = await db["users"].find_one_and_update(
+            {"user_id": user_id},
+            {"$set": updates},
+            return_document=True,
+        )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another user already uses that email address.",
+        )
+
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"User '{user_id}' not found.")
+    return serialize_user(updated)
+
+
+@app.delete("/api/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_user(
+    user_id: str,
+    current_user: dict[str, Any] = Depends(require_roles("ADMIN")),
+):
+    db = db_manager.get_db()
+    existing = await db["users"].find_one({"user_id": user_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"User '{user_id}' not found.")
+
+    if existing["user_id"] == current_user["user_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot delete your own currently signed-in account.",
+        )
+
+    if existing.get("role") == "ADMIN" and bool(existing.get("is_active", True)):
+        active_admin_count = await db["users"].count_documents({"role": "ADMIN", "is_active": True})
+        if active_admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete the last active Administrator account.",
+            )
+
+    await db["users"].delete_one({"user_id": user_id})
+
+
 @app.post("/api/seed")
-async def trigger_seed(force: bool = Query(default=False)) -> dict[str, Any]:
+async def trigger_seed(
+    force: bool = Query(default=False),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+) -> dict[str, Any]:
     db = db_manager.get_db()
     counts = await seed_database(db, force=force)
     return {"seeded": True, "default_semester_id": DEFAULT_SEMESTER_ID, "counts": counts}
@@ -187,17 +387,25 @@ async def trigger_seed(force: bool = Query(default=False)) -> dict[str, Any]:
 
 
 @app.get("/api/instructors", response_model=list[InstructorResponse])
-async def list_instructors(semester_id: Optional[str] = Query(default=None)):
+async def list_instructors(
+    semester_id: Optional[str] = Query(default=None),
+    current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
+):
     db = db_manager.get_db()
     instructors = await db["instructors"].find({}).sort("instructor_id", 1).to_list(length=None)
 
     loads_map: dict[str, dict[str, int | bool]] = {}
     if semester_id:
-        blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
-        subjects = await db["subjects"].find({}).to_list(length=None)
-        subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
-        ins_by_id = {i["instructor_id"]: i for i in instructors}
-        loads_map = compute_instructor_loads(blocks, subjects_by_code, ins_by_id)
+        can_read_semester = True
+        if current_user["role"] == "INSTRUCTOR":
+            sem_doc = await db["semesters"].find_one({"semester_id": semester_id})
+            can_read_semester = bool(sem_doc and sem_doc.get("status") == "Finalized")
+        if can_read_semester:
+            blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
+            subjects = await db["subjects"].find({}).to_list(length=None)
+            subjects_by_code = {s["subject_code"].upper(): s for s in subjects}
+            ins_by_id = {i["instructor_id"]: i for i in instructors}
+            loads_map = compute_instructor_loads(blocks, subjects_by_code, ins_by_id)
 
     results: list[dict[str, Any]] = []
     for doc in instructors:
@@ -213,7 +421,10 @@ async def list_instructors(semester_id: Optional[str] = Query(default=None)):
 
 
 @app.post("/api/instructors", response_model=InstructorResponse, status_code=status.HTTP_201_CREATED)
-async def create_instructor(payload: InstructorCreate):
+async def create_instructor(
+    payload: InstructorCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     doc = payload.model_dump()
     try:
@@ -230,7 +441,11 @@ async def create_instructor(payload: InstructorCreate):
 
 
 @app.patch("/api/instructors/{instructor_id}", response_model=InstructorResponse)
-async def update_instructor(instructor_id: str, payload: InstructorUpdate):
+async def update_instructor(
+    instructor_id: str,
+    payload: InstructorUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     existing = await db["instructors"].find_one({"instructor_id": instructor_id})
     if not existing:
@@ -250,7 +465,10 @@ async def update_instructor(instructor_id: str, payload: InstructorUpdate):
 
 
 @app.delete("/api/instructors/{instructor_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_instructor(instructor_id: str):
+async def delete_instructor(
+    instructor_id: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     res = await db["instructors"].delete_one({"instructor_id": instructor_id})
     if res.deleted_count == 0:
@@ -263,14 +481,19 @@ async def delete_instructor(instructor_id: str):
 
 
 @app.get("/api/rooms", response_model=list[RoomResponse])
-async def list_rooms():
+async def list_rooms(
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
+):
     db = db_manager.get_db()
     docs = await db["rooms"].find({}).sort("room_code", 1).to_list(length=None)
     return [serialize_doc(d) for d in docs]
 
 
 @app.post("/api/rooms", response_model=RoomResponse, status_code=status.HTTP_201_CREATED)
-async def create_room(payload: RoomCreate):
+async def create_room(
+    payload: RoomCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     doc = payload.model_dump()
     try:
@@ -285,7 +508,11 @@ async def create_room(payload: RoomCreate):
 
 
 @app.patch("/api/rooms/{room_code}", response_model=RoomResponse)
-async def update_room(room_code: str, payload: RoomUpdate):
+async def update_room(
+    room_code: str,
+    payload: RoomUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     code = room_code.strip().upper()
     updates = payload.model_dump(exclude_unset=True)
@@ -300,7 +527,10 @@ async def update_room(room_code: str, payload: RoomUpdate):
 
 
 @app.delete("/api/rooms/{room_code}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_room(room_code: str):
+async def delete_room(
+    room_code: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     code = room_code.strip().upper()
     res = await db["rooms"].delete_one({"room_code": code})
@@ -314,7 +544,10 @@ async def delete_room(room_code: str):
 
 
 @app.get("/api/subjects", response_model=list[SubjectResponse])
-async def list_subjects(subject_area: Optional[str] = Query(default=None)):
+async def list_subjects(
+    subject_area: Optional[str] = Query(default=None),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
+):
     db = db_manager.get_db()
     docs = await db["subjects"].find({}).sort("subject_code", 1).to_list(length=None)
     normalized = [serialize_doc(_normalize_subject_doc(d)) for d in docs]
@@ -325,7 +558,10 @@ async def list_subjects(subject_area: Optional[str] = Query(default=None)):
 
 
 @app.post("/api/subjects", response_model=SubjectResponse, status_code=status.HTTP_201_CREATED)
-async def create_subject(payload: SubjectCreate):
+async def create_subject(
+    payload: SubjectCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     doc = payload.model_dump()
     try:
@@ -340,7 +576,11 @@ async def create_subject(payload: SubjectCreate):
 
 
 @app.patch("/api/subjects/{subject_code}", response_model=SubjectResponse)
-async def update_subject(subject_code: str, payload: SubjectUpdate):
+async def update_subject(
+    subject_code: str,
+    payload: SubjectUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     code = subject_code.strip().upper()
     existing = await db["subjects"].find_one({"subject_code": code})
@@ -358,7 +598,10 @@ async def update_subject(subject_code: str, payload: SubjectUpdate):
 
 
 @app.delete("/api/subjects/{subject_code}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_subject(subject_code: str):
+async def delete_subject(
+    subject_code: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     code = subject_code.strip().upper()
     res = await db["subjects"].delete_one({"subject_code": code})
@@ -384,9 +627,14 @@ def _strip_mongo_id(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/semesters", response_model=list[SemesterResponse])
-async def list_semesters():
+async def list_semesters(
+    current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
+):
     db = db_manager.get_db()
-    docs = await db["semesters"].find({}).sort("academic_year", -1).to_list(length=None)
+    sem_query: dict[str, Any] = {}
+    if current_user["role"] == "INSTRUCTOR":
+        sem_query["status"] = "Finalized"
+    docs = await db["semesters"].find(sem_query).sort("academic_year", -1).to_list(length=None)
     block_counts_raw = await db["schedule_blocks"].aggregate(
         [{"$group": {"_id": "$semester_id", "count": {"$sum": 1}}}]
     ).to_list(length=None)
@@ -407,7 +655,10 @@ async def list_semesters():
 
 
 @app.post("/api/semesters", response_model=SemesterResponse, status_code=status.HTTP_201_CREATED)
-async def create_semester(payload: SemesterCreate):
+async def create_semester(
+    payload: SemesterCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     now = utc_now()
     doc = payload.model_dump()
@@ -428,7 +679,11 @@ async def create_semester(payload: SemesterCreate):
 
 
 @app.patch("/api/semesters/{semester_id}", response_model=SemesterResponse)
-async def update_semester(semester_id: str, payload: SemesterUpdate):
+async def update_semester(
+    semester_id: str,
+    payload: SemesterUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
@@ -446,7 +701,10 @@ async def update_semester(semester_id: str, payload: SemesterUpdate):
 
 
 @app.delete("/api/semesters/{semester_id}", response_model=TrashMoveResponse)
-async def delete_semester(semester_id: str):
+async def delete_semester(
+    semester_id: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     """
     Soft-delete a semester schedule by snapshotting its metadata, section offerings,
     and schedule blocks into `schedule_trash` for 7 days, then removing it from active
@@ -499,7 +757,9 @@ async def delete_semester(semester_id: str):
 
 
 @app.get("/api/trash", response_model=list[TrashedScheduleSummary])
-async def list_trashed_schedules():
+async def list_trashed_schedules(
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     """Purge expired trash snapshots (`expires_at <= now`) and return active trash items."""
     db = db_manager.get_db()
     now = utc_now()
@@ -535,6 +795,7 @@ async def list_trashed_schedules():
 async def restore_trashed_schedule(
     trash_id: str,
     target_semester_id: Optional[str] = Query(default=None),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     """
     Restore a trashed schedule snapshot so that it replaces the current active class
@@ -666,7 +927,10 @@ async def restore_trashed_schedule(
 
 
 @app.delete("/api/trash/{trash_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def permanently_delete_trash(trash_id: str):
+async def permanently_delete_trash(
+    trash_id: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     """Permanently delete a trashed schedule snapshot immediately."""
     db = db_manager.get_db()
     res = await db["schedule_trash"].delete_one({"trash_id": trash_id})
@@ -685,6 +949,7 @@ async def list_offerings(
     program: Optional[str] = Query(default=None),
     year_level: Optional[int] = Query(default=None, ge=1, le=4),
     section: Optional[str] = Query(default=None),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     db = db_manager.get_db()
     filt: dict[str, Any] = {}
@@ -707,7 +972,10 @@ async def list_offerings(
 
 
 @app.post("/api/offerings", response_model=SectionOfferingResponse, status_code=status.HTTP_201_CREATED)
-async def create_offering(payload: SectionOfferingCreate):
+async def create_offering(
+    payload: SectionOfferingCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     await _ensure_semester_exists(payload.semester_id)
     doc = payload.model_dump()
@@ -723,7 +991,11 @@ async def create_offering(payload: SectionOfferingCreate):
 
 
 @app.patch("/api/offerings/{offering_id}", response_model=SectionOfferingResponse)
-async def update_offering(offering_id: str, payload: SectionOfferingUpdate):
+async def update_offering(
+    offering_id: str,
+    payload: SectionOfferingUpdate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     existing = await db["section_offerings"].find_one({"offering_id": offering_id})
     if not existing:
@@ -740,7 +1012,10 @@ async def update_offering(offering_id: str, payload: SectionOfferingUpdate):
 
 
 @app.delete("/api/offerings/{offering_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_offering(offering_id: str):
+async def delete_offering(
+    offering_id: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     db = db_manager.get_db()
     res = await db["section_offerings"].delete_one({"offering_id": offering_id})
     if res.deleted_count == 0:
@@ -778,6 +1053,7 @@ def _parse_year_level(raw: str) -> Optional[int]:
 async def import_offerings_csv(
     semester_id: str = Query(..., min_length=3, max_length=48),
     file: UploadFile = File(...),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ) -> dict[str, Any]:
     """
     Import section offerings from a CSV file using the approved 7-column format:
@@ -964,8 +1240,14 @@ async def get_schedule(
     section: Optional[str] = Query(default=None),
     instructor_id: Optional[str] = Query(default=None),
     day_pattern: Optional[DayPattern] = Query(default=None),
+    current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
 ):
-    await _ensure_semester_exists(semester_id)
+    sem_doc = await _ensure_semester_exists(semester_id)
+    if current_user["role"] == "INSTRUCTOR" and sem_doc.get("status") != "Finalized":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Instructors can only view Finalized schedules.",
+        )
     db = db_manager.get_db()
     all_blocks = await db["schedule_blocks"].find({"semester_id": semester_id}).to_list(length=None)
     instructors, rooms, subjects = await _load_master_data()
@@ -1024,6 +1306,7 @@ async def get_schedule(
 async def run_schedule_generator(
     semester_id: str,
     payload: GenerateScheduleRequest = GenerateScheduleRequest(),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
@@ -1095,7 +1378,11 @@ async def run_schedule_generator(
     response_model=ScheduleMutationResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_schedule_block(semester_id: str, payload: ScheduleBlockCreate):
+async def create_schedule_block(
+    semester_id: str,
+    payload: ScheduleBlockCreate,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
 
@@ -1133,6 +1420,7 @@ async def update_schedule_block(
     semester_id: str,
     block_id: str,
     payload: ScheduleBlockPatch,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
@@ -1203,7 +1491,11 @@ async def update_schedule_block(
     "/api/schedules/{semester_id}/blocks/{block_id}",
     status_code=status.HTTP_204_NO_CONTENT,
 )
-async def delete_schedule_block(semester_id: str, block_id: str):
+async def delete_schedule_block(
+    semester_id: str,
+    block_id: str,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     await _ensure_semester_exists(semester_id)
     db = db_manager.get_db()
     existing = await db["schedule_blocks"].find_one(
@@ -1220,7 +1512,11 @@ async def delete_schedule_block(semester_id: str, block_id: str):
 
 
 @app.post("/api/schedules/{semester_id}/merge", response_model=ScheduleMutationResponse)
-async def merge_schedule_blocks(semester_id: str, payload: MergeBlocksRequest):
+async def merge_schedule_blocks(
+    semester_id: str,
+    payload: MergeBlocksRequest,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     """
     Merge 2+ existing unlocked schedule blocks (or unscheduled offerings) into a single
     shared schedule block (PATHFIT_SHARED or LOW_ENROLLMENT_MERGE), validating room capacity
@@ -1393,7 +1689,11 @@ def _normalize_draft_blocks(
 
 
 @app.put("/api/schedules/{semester_id}/save", response_model=ScheduleSaveResponse)
-async def save_schedule_draft(semester_id: str, payload: ScheduleSaveRequest):
+async def save_schedule_draft(
+    semester_id: str,
+    payload: ScheduleSaveRequest,
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
+):
     """
     Atomically commit a full draft schedule for `semester_id` to MongoDB, validate
     all constraints, update semester metadata (`updated_at` and `conflict_count`),
@@ -1454,6 +1754,7 @@ async def save_schedule_draft(semester_id: str, payload: ScheduleSaveRequest):
 async def validate_schedule_draft(
     semester_id: str,
     payload: ScheduleValidateRequest = ScheduleValidateRequest(),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     """
     Run deterministic conflict validation & instructor load computation on either
@@ -1491,6 +1792,7 @@ async def validate_schedule_draft(
 async def auto_resolve_conflicts(
     semester_id: str,
     payload: AutoResolveRequest = AutoResolveRequest(),
+    _current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER")),
 ):
     """
     Run minimal-perturbation CP-SAT conflict auto-resolution in memory on either the
@@ -1576,13 +1878,24 @@ async def export_schedule(
     view: Literal["class_list", "matrix"] = Query(default="class_list"),
     format: Optional[str] = Query(default=None, pattern=r"^(csv|xlsx)$"),
     day_pattern: str = Query(default="ALL"),
+    instructor_id: Optional[str] = Query(default=None),
+    current_user: dict[str, Any] = Depends(require_roles("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")),
 ):
     sem_doc = await _ensure_semester_exists(semester_id)
+    if current_user["role"] == "INSTRUCTOR" and sem_doc.get("status") != "Finalized":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Instructors can only export Finalized schedules.",
+        )
     db = db_manager.get_db()
+
+    block_query: dict[str, Any] = {"semester_id": semester_id}
+    if instructor_id:
+        block_query["instructor_id"] = instructor_id.strip()
 
     blocks = (
         await db["schedule_blocks"]
-        .find({"semester_id": semester_id})
+        .find(block_query)
         .sort([("day_pattern", 1), ("start_slot", 1), ("room_code", 1)])
         .to_list(length=None)
     )

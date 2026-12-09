@@ -9,6 +9,7 @@
 import {
   SUBJECT_AREAS,
   inferSubjectArea,
+  type AuthUser,
   type ConflictItem,
   type CsvImportResponse,
   type DayPattern,
@@ -28,9 +29,13 @@ import {
   type Semester,
   type Subject,
   type SubjectArea,
+  type TokenResponse,
   type TrashMoveResponse,
   type TrashRestoreResponse,
   type TrashedSchedule,
+  type UserCreatePayload,
+  type UserRole,
+  type UserUpdatePayload,
 } from '../types/aices';
 import {
   MAX_SLOT,
@@ -779,10 +784,66 @@ function findPlacement(
 // Stateful Local Fallback Store
 // ---------------------------------------------------------------------------
 
+interface FallbackUserRecord extends AuthUser {
+  password: string;
+}
+
+const FINALIZED_SEMESTER_ID = 'AY2025-2026-2ND';
+
+function seedFallbackUsers(): FallbackUserRecord[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      user_id: 'USR-ADMIN-01',
+      username: 'admin',
+      full_name: 'System Administrator',
+      email: 'admin@columban.edu.ph',
+      password: 'admin123',
+      role: 'ADMIN',
+      linked_instructor_id: null,
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      user_id: 'USR-SCHED-01',
+      username: 'scheduler',
+      full_name: 'Dr. Elena Navarro',
+      email: 'scheduler@columban.edu.ph',
+      password: 'scheduler123',
+      role: 'MAIN_SCHEDULER',
+      linked_instructor_id: null,
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      user_id: 'USR-INST-01',
+      username: 'instructor',
+      full_name: 'Dr. Ricardo Mendoza',
+      email: 'rmendoza@columban.edu.ph',
+      password: 'instructor123',
+      role: 'INSTRUCTOR',
+      linked_instructor_id: 'INS-01',
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+}
+
+function toPublicUser(record: FallbackUserRecord): AuthUser {
+  const { password: _omitted, ...publicUser } = record;
+  void _omitted;
+  return { ...publicUser };
+}
+
 class FallbackStore {
   instructors: Instructor[] = seedInstructors();
   rooms: Room[] = seedRooms();
   subjects: Subject[] = seedSubjects();
+  users: FallbackUserRecord[] = seedFallbackUsers();
+  currentUserId: string | null = null;
   semesters: Semester[] = [
     {
       semester_id: DEFAULT_SEMESTER_ID,
@@ -793,7 +854,7 @@ class FallbackStore {
       updated_at: new Date().toISOString(),
     },
     {
-      semester_id: 'AY2025-2026-2ND',
+      semester_id: FINALIZED_SEMESTER_ID,
       academic_year: '2025-2026',
       semester: '2nd Sem',
       status: 'Finalized',
@@ -823,11 +884,220 @@ class FallbackStore {
       enable_auto_merge: true,
       low_enrollment_threshold: 22,
     });
-    this.blocks = gen.blocks;
+    const activeBlocks = gen.blocks;
+
+    // Also seed a realistic Finalized schedule for AY2025-2026-2ND so Instructor login shows real published classes
+    const finalizedOfferings = this.offerings
+      .filter((o) => o.semester_id === DEFAULT_SEMESTER_ID)
+      .map((o) => ({
+        ...o,
+        offering_id: o.offering_id.replace(DEFAULT_SEMESTER_ID, FINALIZED_SEMESTER_ID),
+        semester_id: FINALIZED_SEMESTER_ID,
+      }));
+    const finalizedBlocks = activeBlocks.map((b) => ({
+      ...b,
+      block_id: b.block_id.replace(DEFAULT_SEMESTER_ID, FINALIZED_SEMESTER_ID),
+      semester_id: FINALIZED_SEMESTER_ID,
+      offering_ids: b.offering_ids.map((id) =>
+        id.replace(DEFAULT_SEMESTER_ID, FINALIZED_SEMESTER_ID)
+      ),
+      subject_codes: [...b.subject_codes],
+      section_codes: [...b.section_codes],
+    }));
+
+    this.offerings = [...this.offerings, ...finalizedOfferings];
+    this.blocks = [...activeBlocks, ...finalizedBlocks];
+  }
+
+  private getActiveUserRecord(): FallbackUserRecord | null {
+    if (!this.currentUserId) return null;
+    const found = this.users.find((u) => u.user_id === this.currentUserId && u.is_active);
+    return found ?? null;
+  }
+
+  private requireRole(...roles: UserRole[]): FallbackUserRecord {
+    const user = this.getActiveUserRecord();
+    if (!user) {
+      throw new Error('Authentication required. Please sign in.');
+    }
+    if (!roles.includes(user.role)) {
+      throw new Error('You do not have permission to perform this action.');
+    }
+    return user;
+  }
+
+  clearSession(): void {
+    this.currentUserId = null;
+  }
+
+  login(username: string, password: string): TokenResponse {
+    const normalized = username.trim().toLowerCase();
+    const record = this.users.find((u) => u.username === normalized);
+    if (!record || record.password !== password) {
+      throw new Error('Invalid username or password.');
+    }
+    if (!record.is_active) {
+      throw new Error('This account is deactivated. Contact your system administrator.');
+    }
+    this.currentUserId = record.user_id;
+    return {
+      access_token: `fallback-jwt:${record.user_id}`,
+      token_type: 'bearer',
+      expires_in_minutes: 480,
+      user: toPublicUser(record),
+    };
+  }
+
+  getCurrentUser(token?: string | null): AuthUser {
+    if (token && token.startsWith('fallback-jwt:')) {
+      const uid = token.slice('fallback-jwt:'.length).trim();
+      const matched = this.users.find((u) => u.user_id === uid);
+      if (!matched || !matched.is_active) {
+        this.currentUserId = null;
+        throw new Error('Session expired. Please sign in again.');
+      }
+      this.currentUserId = matched.user_id;
+      return toPublicUser(matched);
+    }
+    const active = this.getActiveUserRecord();
+    if (!active) {
+      throw new Error('Authentication required. Please sign in.');
+    }
+    return toPublicUser(active);
+  }
+
+  listUsers(): AuthUser[] {
+    this.requireRole('ADMIN');
+    return this.users
+      .slice()
+      .sort((a, b) => a.role.localeCompare(b.role) || a.username.localeCompare(b.username))
+      .map(toPublicUser);
+  }
+
+  createUser(payload: UserCreatePayload): AuthUser {
+    this.requireRole('ADMIN');
+    const username = payload.username.trim().toLowerCase();
+    const email = payload.email.trim().toLowerCase();
+    const fullName = payload.full_name.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{2,47}$/.test(username)) {
+      throw new Error(
+        "Username must be 3-48 characters using lowercase letters, numbers, '.', '_', or '-'."
+      );
+    }
+    if (fullName.length < 2) throw new Error('Full name must be at least 2 characters.');
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      throw new Error('Please provide a valid email address.');
+    }
+    if (!payload.password || payload.password.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
+    if (this.users.some((u) => u.username === username || u.email === email)) {
+      throw new Error('A user with that username or email already exists.');
+    }
+
+    let linkedId: string | null = null;
+    if (payload.role === 'INSTRUCTOR' && payload.linked_instructor_id) {
+      linkedId = payload.linked_instructor_id.trim().toUpperCase();
+      if (!this.instructors.some((i) => i.instructor_id === linkedId)) {
+        throw new Error(`Instructor '${linkedId}' not found in Master Data.`);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const created: FallbackUserRecord = {
+      user_id: `USR-${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
+      username,
+      full_name: fullName,
+      email,
+      password: payload.password,
+      role: payload.role,
+      linked_instructor_id: linkedId,
+      is_active: payload.is_active ?? true,
+      created_at: now,
+      updated_at: now,
+    };
+    this.users.push(created);
+    return toPublicUser(created);
+  }
+
+  updateUser(userId: string, payload: UserUpdatePayload): AuthUser {
+    this.requireRole('ADMIN');
+    const idx = this.users.findIndex((u) => u.user_id === userId);
+    if (idx === -1) throw new Error(`User '${userId}' not found.`);
+    const existing = this.users[idx];
+
+    const nextRole = payload.role ?? existing.role;
+    const nextActive = payload.is_active ?? existing.is_active;
+
+    const wasActiveAdmin = existing.role === 'ADMIN' && existing.is_active;
+    const willBeActiveAdmin = nextRole === 'ADMIN' && nextActive;
+    if (wasActiveAdmin && !willBeActiveAdmin) {
+      const activeAdmins = this.users.filter((u) => u.role === 'ADMIN' && u.is_active).length;
+      if (activeAdmins <= 1) {
+        throw new Error('Cannot demote or deactivate the last active Administrator account.');
+      }
+    }
+
+    const nextEmail = payload.email !== undefined ? payload.email.trim().toLowerCase() : existing.email;
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nextEmail)) {
+      throw new Error('Please provide a valid email address.');
+    }
+    if (this.users.some((u) => u.user_id !== userId && u.email === nextEmail)) {
+      throw new Error('Another user already uses that email address.');
+    }
+
+    let nextLinked = existing.linked_instructor_id;
+    if (nextRole !== 'INSTRUCTOR') {
+      nextLinked = null;
+    } else if (payload.linked_instructor_id !== undefined) {
+      const cleaned = payload.linked_instructor_id ? payload.linked_instructor_id.trim().toUpperCase() : null;
+      if (cleaned && !this.instructors.some((i) => i.instructor_id === cleaned)) {
+        throw new Error(`Instructor '${cleaned}' not found in Master Data.`);
+      }
+      nextLinked = cleaned;
+    }
+
+    if (payload.password !== undefined && payload.password.length > 0 && payload.password.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
+
+    const updated: FallbackUserRecord = {
+      ...existing,
+      full_name: payload.full_name !== undefined ? payload.full_name.trim() : existing.full_name,
+      email: nextEmail,
+      role: nextRole,
+      linked_instructor_id: nextLinked,
+      is_active: nextActive,
+      password: payload.password ? payload.password : existing.password,
+      updated_at: new Date().toISOString(),
+    };
+    this.users[idx] = updated;
+    return toPublicUser(updated);
+  }
+
+  deleteUser(userId: string): void {
+    const actor = this.requireRole('ADMIN');
+    const target = this.users.find((u) => u.user_id === userId);
+    if (!target) throw new Error(`User '${userId}' not found.`);
+    if (target.user_id === actor.user_id) {
+      throw new Error('You cannot delete your own currently signed-in account.');
+    }
+    if (target.role === 'ADMIN' && target.is_active) {
+      const activeAdmins = this.users.filter((u) => u.role === 'ADMIN' && u.is_active).length;
+      if (activeAdmins <= 1) {
+        throw new Error('Cannot delete the last active Administrator account.');
+      }
+    }
+    this.users = this.users.filter((u) => u.user_id !== userId);
   }
 
   listSemesters(): Semester[] {
-    return this.semesters.map((s) => ({
+    const activeUser = this.getActiveUserRecord();
+    const visible =
+      activeUser?.role === 'INSTRUCTOR'
+        ? this.semesters.filter((s) => s.status === 'Finalized')
+        : this.semesters;
+    return visible.map((s) => ({
       ...s,
       block_count: this.blocks.filter((b) => b.semester_id === s.semester_id).length,
       offering_count: this.offerings.filter((o) => o.semester_id === s.semester_id).length,
@@ -1113,6 +1383,15 @@ class FallbackStore {
   }
 
   getSchedule(semesterId: string, filters?: ScheduleFilters): ScheduleListResponse {
+    const semDoc = this.semesters.find((s) => s.semester_id === semesterId);
+    if (!semDoc) {
+      throw new Error(`Semester '${semesterId}' not found.`);
+    }
+    const activeUser = this.getActiveUserRecord();
+    if (activeUser?.role === 'INSTRUCTOR' && semDoc.status !== 'Finalized') {
+      throw new Error('Instructors can only view Finalized schedules.');
+    }
+
     const all = this.blocks.filter((b) => b.semester_id === semesterId);
     tagExtraLoad(all, this.subjects, this.instructors);
     const conflicts = validateScheduleLocal(all, this.instructors, this.rooms, this.subjects);
@@ -1830,8 +2109,15 @@ class FallbackStore {
   exportCsvText(
     semesterId: string,
     view: ExportView = 'class_list',
-    dayPattern = 'ALL'
+    dayPattern = 'ALL',
+    instructorId?: string
   ): string {
+    const semDoc = this.semesters.find((s) => s.semester_id === semesterId);
+    const activeUser = this.getActiveUserRecord();
+    if (activeUser?.role === 'INSTRUCTOR' && semDoc?.status !== 'Finalized') {
+      throw new Error('Instructors can only export Finalized schedules.');
+    }
+
     const DAY_DISPLAY: Record<string, string> = {
       MTH: 'M/TH',
       TF: 'T/F',
@@ -1868,12 +2154,15 @@ class FallbackStore {
     const csvRow = (cells: Array<string | number | null | undefined>) =>
       cells.map(csvCell).join(',');
 
-    const semDoc = this.semesters.find((s) => s.semester_id === semesterId);
     const termFull = semDoc ? SEMESTER_FULL[semDoc.semester] ?? semDoc.semester : 'Semester';
     const semBanner = semDoc ? `${termFull} SY ${semDoc.academic_year}` : semesterId;
 
     const semBlocks = this.blocks
-      .filter((b) => b.semester_id === semesterId)
+      .filter(
+        (b) =>
+          b.semester_id === semesterId &&
+          (!instructorId || b.instructor_id === instructorId)
+      )
       .sort(
         (a, b) =>
           a.day_pattern.localeCompare(b.day_pattern) ||
@@ -2058,9 +2347,21 @@ class FallbackStore {
     return `\uFEFF${lines.join('\r\n')}\r\n`;
   }
 
-  exportScheduleMatrixXlsx(semesterId: string, dayPattern = 'ALL'): Uint8Array {
+  exportScheduleMatrixXlsx(
+    semesterId: string,
+    dayPattern = 'ALL',
+    instructorId?: string
+  ): Uint8Array {
     const semDoc = this.semesters.find((s) => s.semester_id === semesterId) ?? null;
-    const semBlocks = this.blocks.filter((b) => b.semester_id === semesterId);
+    const activeUser = this.getActiveUserRecord();
+    if (activeUser?.role === 'INSTRUCTOR' && semDoc?.status !== 'Finalized') {
+      throw new Error('Instructors can only export Finalized schedules.');
+    }
+    const semBlocks = this.blocks.filter(
+      (b) =>
+        b.semester_id === semesterId &&
+        (!instructorId || b.instructor_id === instructorId)
+    );
     return buildScheduleMatrixXlsx({
       semesterDoc: semDoc,
       semesterId,
