@@ -268,3 +268,45 @@ export interface TrashRestoreResponse {
   conflict_count: number;
   message: string;
 }
+
+export type UserRole = 'ADMIN' | 'MAIN_SCHEDULER' | 'INSTRUCTOR';
+
+export interface AuthUser {
+  id?: string;
+  user_id: string;
+  username: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  linked_instructor_id: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: 'bearer';
+  expires_in_minutes: number;
+  user: AuthUser;
+}
+
+export interface UserCreatePayload {
+  username: string;
+  full_name: string;
+  email: string;
+  password: string;
+  role: UserRole;
+  linked_instructor_id?: string | null;
+  is_active?: boolean;
+}
+
+export interface UserUpdatePayload {
+  full_name?: string;
+  email?: string;
+  password?: string;
+  role?: UserRole;
+  linked_instructor_id?: string | null;
+  is_active?: boolean;
+}
+

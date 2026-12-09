@@ -712,3 +712,143 @@ class TrashRestoreResponse(BaseModel):
     conflict_count: int
     message: str
 
+
+# ---------------------------------------------------------------------------
+# 7. Authentication & Role-Based Access Control (RBAC)
+# ---------------------------------------------------------------------------
+
+UserRole = Literal["ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR"]
+VALID_USER_ROLES: tuple[str, ...] = ("ADMIN", "MAIN_SCHEDULER", "INSTRUCTOR")
+
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,47}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def normalize_username(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not cleaned:
+            raise ValueError("Username is required.")
+        return cleaned
+
+
+class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=3, max_length=48)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=120)
+    password: str = Field(..., min_length=6, max_length=128)
+    role: UserRole = "INSTRUCTOR"
+    linked_instructor_id: Optional[str] = Field(default=None, max_length=32)
+    is_active: bool = True
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _USERNAME_RE.match(cleaned):
+            raise ValueError(
+                "Username must be 3-48 characters using lowercase letters, numbers, '.', '_', or '-'."
+            )
+        return cleaned
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Full name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("Please provide a valid email address.")
+        return cleaned
+
+    @field_validator("linked_instructor_id")
+    @classmethod
+    def normalize_linked_instructor(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def enforce_role_link(self) -> "UserCreate":
+        if self.role != "INSTRUCTOR":
+            self.linked_instructor_id = None
+        return self
+
+
+class UserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    email: Optional[str] = Field(default=None, min_length=5, max_length=120)
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+    role: Optional[UserRole] = None
+    linked_instructor_id: Optional[str] = Field(default=None, max_length=32)
+    is_active: Optional[bool] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Full name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("Please provide a valid email address.")
+        return cleaned
+
+    @field_validator("linked_instructor_id")
+    @classmethod
+    def normalize_linked_instructor(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        return cleaned or None
+
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: Optional[str] = None
+    user_id: str
+    username: str
+    full_name: str
+    email: str
+    role: UserRole
+    linked_instructor_id: Optional[str] = None
+    is_active: bool = True
+    created_at: datetime
+    updated_at: datetime
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in_minutes: int
+    user: UserResponse
+
+

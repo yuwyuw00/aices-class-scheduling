@@ -6,6 +6,7 @@ motor==3.6.0
 pymongo==4.9.2
 ortools==9.11.4210
 openpyxl==3.1.5
+PyJWT==2.10.1
 python-dotenv==1.0.1
 python-multipart==0.0.20
 pytest==8.3.4
